@@ -46,3 +46,14 @@ Zed is developed by **Zed Industries, Inc.**, a for-profit company.
 If you’d like to financially support the project, you can do so via GitHub Sponsors.
 Sponsorships go directly to Zed Industries and are used as general company revenue.
 There are no perks or entitlements associated with sponsorship.
+
+## Native Flutter fork
+
+This fork keeps Flutter tooling in `crates/flutter` and gates it with the Cargo feature `flutter_support`.
+
+- Build: `cargo check -p zed --features flutter_support`
+- Core tests: `cargo test -p flutter`
+- UI integration: `cargo check -p flutter --features ui`
+- Sync against a stable Zed release: `./scripts/sync-upstream.sh v1.33.0`
+
+Flutter settings are isolated under the top-level `flutter` key in Zed settings. The core crate does not modify Zed’s global settings schema.
