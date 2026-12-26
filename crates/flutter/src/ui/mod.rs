@@ -1,223 +1,1334 @@
 //! GPUI integration for native Flutter tooling.
 //!
-//! The stateful process/session logic remains in the plain-Rust modules above;
-//! this module only owns Zed-facing views, commands and workspace registration.
+//! The daemon/session and command implementations live in the core modules;
+//! this module connects them to a workspace panel, status item and actions.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, SharedString, WeakEntity,
-    Window, actions,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, Render,
+    SharedString, Subscription, Task, WeakEntity, Window, actions, prelude::*,
 };
-use ui::{Button, ButtonCommon, Clickable, Divider, IconButton, IconName, Label, LabelSize, Tooltip, prelude::*};
+use ui::{
+    Button, ButtonCommon, Clickable, Divider, DividerColor, IconButton, IconName, Label, LabelSize,
+    Tooltip, prelude::*,
+};
 use workspace::dock::{DockPosition, PanelEvent};
 use workspace::{HideStatusItem, ItemHandle, Panel, StatusItemView, Workspace};
 
-use crate::devices::Device;
-use crate::inspector::InspectorNode;
+use crate::devices::{Device, parse_devices, select_device};
+use crate::devtools::devtools_from_vm_service;
+use crate::diagnostics::run_doctor;
+use crate::inspector::{
+    CreationLocation, InspectorNode, InspectorToggle, extensions, object_group_params,
+    parse_widget_tree,
+};
 use crate::project::FlutterProject;
-use crate::sdk::{FlutterSdk, resolve};
-use crate::session::SessionSnapshot;
-use crate::settings::FlutterSettings;
+use crate::pub_actions::{PubAction, run_pub_action};
+use crate::reload::{ReloadKind, is_reload_relevant_path};
+use crate::sdk::{FlutterSdk, FlutterVersion, query_version, resolve};
+use crate::session::{
+    FlutterRunSpec, FlutterSession, RequestKind, SessionEvent, SessionPhase, SessionSnapshot,
+};
+use crate::settings::{FlutterSettings, HotReloadOnSave};
 
-actions!(flutter, [
-    /// Starts or reruns the current Flutter project.
-    Run,
-    /// Stops the running Flutter application.
-    Stop,
-    /// Hot reloads the running Flutter application.
-    HotReload,
-    /// Hot restarts the running Flutter application.
-    HotRestart,
-    /// Toggles the Flutter Inspector and DevTools panel.
-    ToggleInspector,
-    /// Opens Flutter DevTools in the system browser.
-    OpenDevTools,
-    /// Runs `flutter pub get` for the current project.
-    PubGet,
-    /// Runs `flutter pub upgrade` for the current project.
-    PubUpgrade,
-    /// Runs `flutter pub outdated` for the current project.
-    PubOutdated,
-    /// Runs `flutter doctor -v` for the current SDK.
-    Doctor,
-]);
+const MAX_LOG_LINES: usize = 300;
+const INSPECTOR_OBJECT_GROUP: &str = "zed-flutter-inspector";
 
-#[derive(Default)]
+actions!(
+    flutter,
+    [
+        /// Starts or reruns the current Flutter project.
+        Run,
+        /// Stops the running Flutter application.
+        Stop,
+        /// Hot reloads the running Flutter application.
+        HotReload,
+        /// Hot restarts the running Flutter application.
+        HotRestart,
+        /// Toggles the Flutter Inspector and DevTools panel.
+        ToggleInspector,
+        /// Opens Flutter DevTools in the system browser.
+        OpenDevTools,
+        /// Runs `flutter pub get` for the current project.
+        PubGet,
+        /// Runs `flutter pub upgrade` for the current project.
+        PubUpgrade,
+        /// Runs `flutter pub outdated` for the current project.
+        PubOutdated,
+        /// Runs `flutter doctor -v` for the current SDK.
+        Doctor,
+    ]
+);
+
+pub type SourceOpener = Arc<
+    dyn Fn(&mut Workspace, PathBuf, u32, u32, &mut Window, &mut Context<Workspace>) + Send + Sync,
+>;
+
+struct SourceOpenerGlobal(SourceOpener);
+
+impl gpui::Global for SourceOpenerGlobal {}
+
+pub fn set_source_opener(cx: &mut App, opener: SourceOpener) {
+    cx.set_global(SourceOpenerGlobal(opener));
+}
+
+#[derive(Clone)]
+struct FlattenedInspectorNode {
+    row_key: SharedString,
+    depth: usize,
+    name: SharedString,
+    description: SharedString,
+    created_by_local_project: bool,
+    creation_location: Option<CreationLocation>,
+}
+
+fn flatten_inspector_tree(
+    node: &InspectorNode,
+    depth: usize,
+    path_key: &str,
+    out: &mut Vec<FlattenedInspectorNode>,
+) {
+    let row_key: SharedString = node
+        .id
+        .as_deref()
+        .map(str::to_owned)
+        .unwrap_or_else(|| path_key.to_owned())
+        .into();
+    out.push(FlattenedInspectorNode {
+        row_key,
+        depth,
+        name: node.name.clone().into(),
+        description: node.description.clone().into(),
+        created_by_local_project: node.created_by_local_project,
+        creation_location: node.creation_location.clone(),
+    });
+    for (index, child) in node.children.iter().enumerate() {
+        let child_key = format!("{path_key}.{index}");
+        flatten_inspector_tree(child, depth + 1, &child_key, out);
+    }
+}
+
+#[derive(Clone, Default)]
 struct UiState {
+    root: Option<PathBuf>,
     project: Option<FlutterProject>,
     sdk: Option<FlutterSdk>,
+    version: Option<FlutterVersion>,
     devices: Vec<Device>,
     selected_device: Option<String>,
     snapshot: Option<SessionSnapshot>,
     inspector: Option<InspectorNode>,
-    devtools_uri: Option<String>,
-    messages: VecDeque<SharedString>,
+    selected_inspector_node: Option<SharedString>,
+    inspector_status: Option<SharedString>,
+    inspector_toggles: HashMap<InspectorToggle, bool>,
+    logs: VecDeque<SharedString>,
+    worker: Option<mpsc::Sender<WorkerCommand>>,
+    command_busy: bool,
+}
+
+type SharedState = Arc<Mutex<UiState>>;
+
+enum WorkerCommand {
+    Reload(ReloadKind),
+    Stop,
+    RefreshInspector,
+    Toggle(InspectorToggle, bool),
+    Save(PathBuf, HotReloadOnSave),
+}
+
+fn push_log(state: &mut UiState, message: impl Into<SharedString>) {
+    state.logs.push_back(message.into());
+    while state.logs.len() > MAX_LOG_LINES {
+        state.logs.pop_front();
+    }
+}
+
+fn snapshot_state(shared: &SharedState) -> UiState {
+    shared.lock().map(|state| state.clone()).unwrap_or_default()
+}
+
+fn workspace_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    workspace
+        .worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).abs_path().as_ref().to_path_buf())
+}
+
+fn initial_state(workspace: &Workspace, cx: &App) -> UiState {
+    let root = workspace_root(workspace, cx);
+    let project = root
+        .as_deref()
+        .and_then(FlutterProject::find_root)
+        .or_else(|| {
+            root.as_deref()
+                .and_then(|path| FlutterProject::detect(path).ok().flatten())
+        });
+    let settings = FlutterSettings::load(root.as_deref()).unwrap_or_default();
+    let sdk = resolve(root.as_deref(), &settings).sdk;
+    UiState {
+        root,
+        project,
+        sdk,
+        ..UiState::default()
+    }
+}
+
+fn query_devices(sdk: &FlutterSdk, root: &Path) -> Result<(Vec<Device>, FlutterVersion), String> {
+    let version = query_version(sdk)?;
+    let mut command = sdk.command();
+    command.args(["devices", "--machine"]).current_dir(root);
+    let output = command
+        .output()
+        .map_err(|error| format!("Could not run `flutter devices --machine`: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() && stdout.trim().is_empty() {
+        return Err(format!(
+            "`flutter devices --machine` exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let devices = parse_devices(&stdout).map_err(|error| error.to_string())?;
+    Ok((devices, version))
+}
+
+fn start_device_refresh(shared: SharedState, sdk: FlutterSdk, root: PathBuf) {
+    thread::Builder::new()
+        .name("zed-flutter-devices".into())
+        .spawn(move || match query_devices(&sdk, &root) {
+            Ok((devices, version)) => {
+                if let Ok(mut state) = shared.lock() {
+                    let preferred = state.selected_device.as_deref();
+                    let selected =
+                        select_device(&devices, preferred).map(|device| device.id.clone());
+                    state.devices = devices;
+                    state.selected_device = selected;
+                    state.version = Some(version);
+                    push_log(&mut state, "Flutter SDK and connected devices refreshed.");
+                }
+            }
+            Err(error) => {
+                if let Ok(mut state) = shared.lock() {
+                    push_log(&mut state, error);
+                }
+            }
+        })
+        .ok();
 }
 
 pub struct FlutterStatusItem {
     workspace: WeakEntity<Workspace>,
-    state: UiState,
-}
-
-impl FlutterStatusItem {
-    pub fn new(workspace: &Workspace) -> Self {
-        Self { workspace: workspace.weak_handle(), state: UiState::default() }
-    }
-
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.workspace.upgrade() else { return };
-        if let Some(worktree) = workspace.read(cx).project().read(cx).worktrees(cx).next() {
-            let root = worktree.read(cx).root_name().to_string();
-            let path = worktree.read(cx).abs_path();
-            let _ = (root, path);
-        }
-        let settings = FlutterSettings::load(None).unwrap_or_default();
-        let resolution = resolve(None, &settings);
-        self.state.sdk = resolution.sdk;
-        cx.notify();
-    }
+    state: SharedState,
 }
 
 impl Render for FlutterStatusItem {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !FlutterSettings::load(None).unwrap_or_default().show_device_status_item {
+        if !FlutterSettings::load(None)
+            .unwrap_or_default()
+            .show_device_status_item
+        {
             return div().hidden().into_any_element();
         }
-        let label = self.state.selected_device.clone().unwrap_or_else(|| {
-            self.state.snapshot.as_ref().and_then(|s| s.device_id.clone()).unwrap_or_else(|| "Flutter".into())
-        });
+        let state = snapshot_state(&self.state);
+        let label = if let Some(device) = state
+            .selected_device
+            .as_deref()
+            .and_then(|id| state.devices.iter().find(|device| device.id == id))
+        {
+            format!("Flutter · {}", device.name)
+        } else if state.sdk.is_some() {
+            "Flutter · no device".into()
+        } else {
+            "Flutter · SDK missing".into()
+        };
         div()
-            .child(Button::new("flutter-status", label)
-                .label_size(LabelSize::Small)
-                .start_icon(ui::Icon::new(IconName::Debug))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(workspace) = this.workspace.upgrade() {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.toggle_panel_focus::<FlutterPanel>(window, cx);
-                        });
-                    }
-                }))
-                .tooltip(Tooltip::text("Flutter run and devices")))
+            .child(
+                Button::new("flutter-status", label)
+                    .label_size(LabelSize::Small)
+                    .start_icon(ui::Icon::new(IconName::Flutter))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(workspace) = this.workspace.upgrade() {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.reveal_panel::<FlutterPanel>(window, cx);
+                            });
+                        }
+                    }))
+                    .tooltip(Tooltip::text(
+                        "Flutter project, device and session controls",
+                    )),
+            )
             .into_any_element()
     }
 }
 
 impl StatusItemView for FlutterStatusItem {
-    fn set_active_pane_item(&mut self, _: Option<&dyn ItemHandle>, _: &mut Window, cx: &mut Context<Self>) {
-        self.refresh(cx);
+    fn set_active_pane_item(
+        &mut self,
+        _: Option<&dyn ItemHandle>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
     }
 
     fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
+        // Visibility is controlled by the isolated flutter.show_device_status_item setting.
         None
     }
 }
 
 pub struct FlutterPanel {
     focus_handle: FocusHandle,
-    state: UiState,
+    workspace: WeakEntity<Workspace>,
+    state: SharedState,
+    _save_subscription: Option<Subscription>,
+    _poll_task: Option<Task<()>>,
 }
 
 impl FlutterPanel {
-    pub fn load(_workspace: WeakEntity<Workspace>, cx: &mut App) -> Entity<Self> {
-        cx.new(|cx| {
-            let focus_handle = cx.focus_handle();
-            Self { focus_handle, state: UiState::default() }
-        })
+    pub fn load(workspace: &Workspace, cx: &mut App) -> Entity<Self> {
+        let initial = initial_state(workspace, cx);
+        let state = Arc::new(Mutex::new(initial));
+        let workspace_handle = workspace.weak_handle();
+        let panel = cx.new(|cx| Self {
+            focus_handle: cx.focus_handle(),
+            workspace: workspace_handle,
+            state: state.clone(),
+            _save_subscription: None,
+            _poll_task: None,
+        });
+        let current = snapshot_state(&state);
+        if let (Some(sdk), Some(root)) = (current.sdk, current.root) {
+            start_device_refresh(state, sdk, root);
+        } else if let Ok(mut state) = state.lock() {
+            push_log(
+                &mut state,
+                "Flutter SDK not found. Set flutter.sdk_path or make flutter available on PATH.",
+            );
+        }
+        panel
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let settings = FlutterSettings::load(None).unwrap_or_default();
-        let resolution = resolve(None, &settings);
-        self.state.sdk = resolution.sdk;
+    fn send(&mut self, command: WorkerCommand, cx: &mut Context<Self>) {
+        let sender = snapshot_state(&self.state).worker;
+        match sender {
+            Some(sender) => {
+                if sender.send(command).is_err() {
+                    if let Ok(mut state) = self.state.lock() {
+                        state.worker = None;
+                        push_log(
+                            &mut state,
+                            "Flutter process has disconnected; run it again.",
+                        );
+                    }
+                }
+            }
+            None => {
+                if let Ok(mut state) = self.state.lock() {
+                    push_log(&mut state, "Start a Flutter app before using this command.");
+                }
+            }
+        }
         cx.notify();
+    }
+
+    fn run(&mut self, cx: &mut Context<Self>) {
+        let snapshot = snapshot_state(&self.state);
+        if snapshot.worker.is_some() {
+            push_log_locked(&self.state, "Flutter app is already starting or running.");
+            cx.notify();
+            return;
+        }
+        let (Some(root), Some(sdk)) = (snapshot.root.clone(), snapshot.sdk.clone()) else {
+            push_log_locked(
+                &self.state,
+                "Open a Flutter project and configure a valid Flutter SDK first.",
+            );
+            cx.notify();
+            return;
+        };
+        if snapshot.devices.is_empty() {
+            push_log_locked(
+                &self.state,
+                "No connected Flutter devices found. Connect one, refresh devices, then run again.",
+            );
+            cx.notify();
+            return;
+        }
+
+        let settings = FlutterSettings::load(Some(&root)).unwrap_or_default();
+        let selected_device = snapshot
+            .selected_device
+            .as_deref()
+            .and_then(|id| snapshot.devices.iter().find(|device| device.id == id))
+            .or_else(|| select_device(&snapshot.devices, None));
+        let Some(device) = selected_device.filter(|device| device.is_runnable()) else {
+            push_log_locked(&self.state, "No runnable Flutter device is connected.");
+            cx.notify();
+            return;
+        };
+        let mut spec = FlutterRunSpec::new(sdk, root.clone()).device(device.id.clone());
+        spec.start_paused = settings.start_paused;
+        spec.extra_args = settings.run_args.clone();
+
+        let (sender, receiver) = mpsc::channel();
+        if let Ok(mut state) = self.state.lock() {
+            state.worker = Some(sender);
+            state.snapshot = None;
+            state.inspector = None;
+            push_log(
+                &mut state,
+                format!("Starting Flutter on {}…", device.label()),
+            );
+        }
+        cx.notify();
+        let shared = self.state.clone();
+        thread::Builder::new()
+            .name("zed-flutter-run-session".into())
+            .spawn(move || {
+                run_session(
+                    shared,
+                    receiver,
+                    spec,
+                    settings.reload_debounce_ms,
+                    settings.auto_open_inspector,
+                )
+            })
+            .map_err(|error| {
+                push_log_locked(
+                    &self.state,
+                    format!("Could not start Flutter worker: {error}"),
+                )
+            })
+            .ok();
+    }
+
+    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let state = snapshot_state(&self.state);
+        if let (Some(sdk), Some(root)) = (state.sdk, state.root) {
+            push_log_locked(&self.state, "Refreshing Flutter devices…");
+            start_device_refresh(self.state.clone(), sdk, root);
+        } else {
+            push_log_locked(
+                &self.state,
+                "Flutter SDK not found. Check flutter.sdk_path or PATH.",
+            );
+        }
+        cx.notify();
+    }
+
+    fn cycle_device(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.devices.is_empty() {
+                push_log(
+                    &mut state,
+                    "No connected devices. Use Refresh Devices after connecting one.",
+                );
+            } else {
+                let current = state.selected_device.as_ref().and_then(|id| {
+                    state
+                        .devices
+                        .iter()
+                        .filter(|device| device.is_runnable())
+                        .position(|device| &device.id == id)
+                });
+                let runnable_devices = state
+                    .devices
+                    .iter()
+                    .filter(|device| device.is_runnable())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if runnable_devices.is_empty() {
+                    push_log(&mut state, "No runnable device is connected.");
+                    cx.notify();
+                    return;
+                }
+                let next = current.map(|index| (index + 1) % runnable_devices.len()).unwrap_or(0);
+                let selected = runnable_devices[next].clone();
+                state.selected_device = Some(selected.id.clone());
+                push_log(&mut state, format!("Selected device: {}", selected.label()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn hot_reload(&mut self, cx: &mut Context<Self>) {
+        self.send(WorkerCommand::Reload(ReloadKind::HotReload), cx);
+    }
+
+    fn hot_restart(&mut self, cx: &mut Context<Self>) {
+        self.send(WorkerCommand::Reload(ReloadKind::HotRestart), cx);
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.send(WorkerCommand::Stop, cx);
+    }
+
+    fn inspect(&mut self, cx: &mut Context<Self>) {
+        self.send(WorkerCommand::RefreshInspector, cx);
+    }
+
+    fn select_inspector_node(
+        &mut self,
+        node: FlattenedInspectorNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = snapshot_state(&self.state).root;
+        let status_message = if let Some(location) = node.creation_location.as_ref() {
+            if let Some(file_path) = location.file_path(root.as_deref()) {
+                if let Some(workspace) = self.workspace.upgrade() {
+                    if let Some(opener) = cx
+                        .try_global::<SourceOpenerGlobal>()
+                        .map(|global| global.0.clone())
+                    {
+                        let line = location.line;
+                        let column = location.column;
+                        workspace.update(cx, |workspace, cx| {
+                            opener(workspace, file_path, line, column, window, cx);
+                        });
+                        Some(SharedString::from(location.location_label()))
+                    } else {
+                        Some(SharedString::from(format!(
+                            "Source jump unavailable for {}",
+                            location.location_label()
+                        )))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some(SharedString::from(format!(
+                    "Unresolved source path for {}",
+                    node.name
+                )))
+            }
+        } else {
+            Some(SharedString::from(format!(
+                "No source location for {}",
+                node.name
+            )))
+        };
+
+        if let Ok(mut state) = self.state.lock() {
+            state.selected_inspector_node = Some(node.row_key);
+            state.inspector_status = status_message;
+        }
+        cx.notify();
+    }
+
+    fn toggle_inspector_extension(&mut self, toggle: InspectorToggle, cx: &mut Context<Self>) {
+        let enabled = snapshot_state(&self.state)
+            .inspector_toggles
+            .get(&toggle)
+            .copied()
+            .unwrap_or(false);
+        self.send(WorkerCommand::Toggle(toggle, !enabled), cx);
+    }
+
+    fn open_devtools(&mut self, cx: &mut Context<Self>) {
+        let state = snapshot_state(&self.state);
+        let url = state
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.devtools_uri.clone())
+            .or_else(|| {
+                state
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.vm_service_ws_uri.as_deref())
+                    .and_then(devtools_from_vm_service)
+            });
+        match url {
+            Some(url) => cx.open_url(&url),
+            None => push_log_locked(
+                &self.state,
+                "DevTools is not available yet. Wait for the app to start.",
+            ),
+        }
+        cx.notify();
+    }
+
+    fn run_pub(&mut self, action: PubAction, cx: &mut Context<Self>) {
+        let state = snapshot_state(&self.state);
+        let (Some(root), Some(sdk)) = (state.root, state.sdk) else {
+            push_log_locked(&self.state, "Flutter SDK or project root is unavailable.");
+            cx.notify();
+            return;
+        };
+        if let Ok(mut state) = self.state.lock() {
+            if state.command_busy {
+                push_log(&mut state, "Another Flutter command is still running.");
+                cx.notify();
+                return;
+            }
+            state.command_busy = true;
+            push_log(
+                &mut state,
+                format!("Running flutter pub {}…", action.subcommand()),
+            );
+        }
+        cx.notify();
+        let shared = self.state.clone();
+        thread::Builder::new()
+            .name("zed-flutter-pub".into())
+            .spawn(move || match run_pub_action(&sdk, action, &root, &[]) {
+                Ok(result) => {
+                    if let Ok(mut state) = shared.lock() {
+                        let success = result.success();
+                        push_log(&mut state, result.summary());
+                        let output = if result.output.stdout.trim().is_empty() {
+                            result.output.stderr.clone()
+                        } else {
+                            result.output.stdout.clone()
+                        };
+                        for line in output.lines() {
+                            push_log(&mut state, line.to_owned());
+                        }
+                        if success && action == PubAction::Get {
+                            state.project = FlutterProject::detect(&root).ok().flatten();
+                        }
+                        state.command_busy = false;
+                    }
+                }
+                Err(error) => {
+                    if let Ok(mut state) = shared.lock() {
+                        push_log(&mut state, format!("Flutter pub command failed: {error}"));
+                        state.command_busy = false;
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn doctor(&mut self, cx: &mut Context<Self>) {
+        let state = snapshot_state(&self.state);
+        let (Some(root), Some(sdk)) = (state.root, state.sdk) else {
+            push_log_locked(&self.state, "Flutter SDK or project root is unavailable.");
+            cx.notify();
+            return;
+        };
+        if let Ok(mut state) = self.state.lock() {
+            if state.command_busy {
+                push_log(&mut state, "Another Flutter command is still running.");
+                cx.notify();
+                return;
+            }
+            state.command_busy = true;
+            push_log(&mut state, "Running flutter doctor -v…");
+        }
+        cx.notify();
+        let shared = self.state.clone();
+        thread::Builder::new()
+            .name("zed-flutter-doctor".into())
+            .spawn(move || match run_doctor(&sdk, Some(&root)) {
+                Ok(report) => {
+                    if let Ok(mut state) = shared.lock() {
+                        push_log(&mut state, report.summary());
+                        for section in report.sections {
+                            push_log(&mut state, section.display());
+                        }
+                        state.command_busy = false;
+                    }
+                }
+                Err(error) => {
+                    if let Ok(mut state) = shared.lock() {
+                        push_log(&mut state, format!("flutter doctor failed: {error}"));
+                        state.command_busy = false;
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn saved_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let settings = snapshot_state(&self.state)
+            .root
+            .as_deref()
+            .and_then(|root| FlutterSettings::load(Some(root)).ok())
+            .unwrap_or_default();
+        let Some(root) = snapshot_state(&self.state).root else {
+            return;
+        };
+        if !is_reload_relevant_path(&path, Some(&root)) {
+            return;
+        }
+        let policy = settings.hot_reload_on_save;
+        self.send(WorkerCommand::Save(path, policy), cx);
+    }
+
+    fn attach_workspace_events(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.weak_entity();
+        self._save_subscription = Some(cx.subscribe_in(
+            workspace,
+            window,
+            move |_, _, event: &workspace::Event, window, cx| {
+                let workspace::Event::UserSavedItem { item, .. } = event else {
+                    return;
+                };
+                let Some(item) = item.upgrade() else { return };
+                let Some(project_path) = item.project_path(cx) else {
+                    return;
+                };
+                let Some(panel_view) = panel.upgrade() else {
+                    return;
+                };
+                let path = project_path.path.as_std_path().to_path_buf();
+                panel_view.update(cx, |panel, cx| panel.saved_file(path, cx));
+                let _ = window;
+            },
+        ));
+    }
+
+    fn install_poll_task(
+        &mut self,
+        window: &Window,
+        status: WeakEntity<FlutterStatusItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.weak_entity();
+        self._poll_task = Some(cx.spawn_in(window, async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if panel.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                    break;
+                }
+                if status.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+fn push_log_locked(shared: &SharedState, message: impl Into<SharedString>) {
+    if let Ok(mut state) = shared.lock() {
+        push_log(&mut state, message);
+    }
+}
+
+fn run_session(
+    shared: SharedState,
+    commands: mpsc::Receiver<WorkerCommand>,
+    spec: FlutterRunSpec,
+    debounce_ms: u64,
+    auto_open_inspector: bool,
+) {
+    let mut session = match FlutterSession::launch(&spec, debounce_ms) {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(mut state) = shared.lock() {
+                push_log(&mut state, format!("Could not start Flutter: {error}"));
+                state.worker = None;
+            }
+            return;
+        }
+    };
+    if let Ok(mut state) = shared.lock() {
+        state.snapshot = Some(session.snapshot());
+        push_log(
+            &mut state,
+            "Flutter run process started; waiting for app startup…",
+        );
+    }
+
+    let mut stopping = false;
+    while session.is_process_alive() {
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                WorkerCommand::Reload(kind) => match session.request_reload(kind) {
+                    Ok(_) => push_log_locked(&shared, format!("{} requested.", kind.label())),
+                    Err(error) => {
+                        push_log_locked(&shared, format!("{} failed: {error}", kind.label()))
+                    }
+                },
+                WorkerCommand::Stop => {
+                    stopping = true;
+                    if let Err(error) = session.request_stop() {
+                        session.kill();
+                        push_log_locked(
+                            &shared,
+                            format!("Stop request failed; terminated process: {error}"),
+                        );
+                    } else {
+                        push_log_locked(&shared, "Stopping Flutter app…");
+                    }
+                }
+                WorkerCommand::RefreshInspector => {
+                    let params = object_group_params(INSPECTOR_OBJECT_GROUP, None);
+                    if let Err(error) = session.request_service_extension(
+                        extensions::INSPECTOR_GET_ROOT_WIDGET_SUMMARY_TREE,
+                        params,
+                    ) {
+                        push_log_locked(&shared, format!("Inspector request failed: {error}"));
+                    }
+                }
+                WorkerCommand::Toggle(toggle, enabled) => {
+                    if let Err(error) = session
+                        .request_service_extension(toggle.extension_name(), toggle.params(enabled))
+                    {
+                        push_log_locked(
+                            &shared,
+                            format!("{} toggle failed: {error}", toggle.label()),
+                        );
+                    } else if let Ok(mut state) = shared.lock() {
+                        state.inspector_toggles.insert(toggle, enabled);
+                        push_log(
+                            &mut state,
+                            format!(
+                                "{} {}",
+                                toggle.label(),
+                                if enabled { "enabled" } else { "disabled" }
+                            ),
+                        );
+                    }
+                }
+                WorkerCommand::Save(path, policy) => {
+                    if session
+                        .schedule_save(policy, &path, Some(&spec.project_root))
+                        .is_some()
+                    {
+                        push_log_locked(&shared, format!("Save queued for {}", path.display()));
+                    }
+                }
+            }
+        }
+
+        if let Err(error) = session.tick() {
+            push_log_locked(&shared, format!("Flutter session timer failed: {error}"));
+        }
+        let events = session.drain_events();
+        for event in events {
+            match &event {
+                SessionEvent::AppStarted { .. } => {
+                    push_log_locked(&shared, "Flutter app started.");
+                    if auto_open_inspector {
+                        let params = object_group_params(INSPECTOR_OBJECT_GROUP, None);
+                        if let Err(error) = session.request_service_extension(
+                            extensions::INSPECTOR_GET_ROOT_WIDGET_SUMMARY_TREE,
+                            params,
+                        ) {
+                            push_log_locked(&shared, format!("Could not open Inspector: {error}"));
+                        }
+                    }
+                }
+                SessionEvent::Progress(progress) => {
+                    push_log_locked(&shared, progress.message.clone());
+                }
+                SessionEvent::DevToolsUri(uri) => {
+                    push_log_locked(&shared, format!("DevTools available: {uri}"));
+                }
+                SessionEvent::Stderr(line) => push_log_locked(&shared, line.clone()),
+                SessionEvent::ProtocolError(error) => {
+                    push_log_locked(&shared, format!("Flutter protocol: {error}"))
+                }
+                SessionEvent::RequestFailed { method, error, .. } => {
+                    push_log_locked(&shared, format!("{method} failed: {error}"));
+                }
+                SessionEvent::RequestCompleted {
+                    kind: RequestKind::ServiceExtension(method),
+                    result,
+                    ..
+                } if method == extensions::INSPECTOR_GET_ROOT_WIDGET_SUMMARY_TREE => {
+                    match parse_widget_tree(result) {
+                        Ok(tree) => {
+                            if let Ok(mut state) = shared.lock() {
+                                state.inspector = Some(tree);
+                                push_log(&mut state, "Widget tree refreshed.");
+                            }
+                        }
+                        Err(error) => push_log_locked(
+                            &shared,
+                            format!("Could not parse widget tree: {error}"),
+                        ),
+                    }
+                }
+                SessionEvent::RequestCompleted {
+                    kind: RequestKind::Reload(kind),
+                    result,
+                    ..
+                } => {
+                    push_log_locked(&shared, format!("{} completed: {}", kind.label(), result));
+                }
+                SessionEvent::Exited { code, success } => {
+                    push_log_locked(
+                        &shared,
+                        format!("Flutter process exited (code {code:?}, success={success})."),
+                    );
+                }
+                SessionEvent::Daemon(event) => {
+                    if let Some(entry) = session.log_entry(event) {
+                        push_log_locked(&shared, entry.message);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Ok(mut state) = shared.lock() {
+            state.snapshot = Some(session.snapshot());
+        }
+        if stopping
+            && matches!(
+                session.snapshot().phase,
+                SessionPhase::Stopped | SessionPhase::Disconnected { .. }
+            )
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(35));
+    }
+    if let Ok(mut state) = shared.lock() {
+        state.snapshot = Some(session.snapshot());
+        state.worker = None;
     }
 }
 
 impl EventEmitter<PanelEvent> for FlutterPanel {}
 impl Focusable for FlutterPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus_handle.clone() }
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl Panel for FlutterPanel {
-    fn persistent_name() -> &'static str { "FlutterPanel" }
-    fn panel_key() -> &'static str { "flutter" }
-    fn position(&self, _: &Window, _: &App) -> DockPosition { DockPosition::Right }
-    fn position_is_valid(&self, _: DockPosition) -> bool { true }
-    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
-        let _ = position;
+    fn persistent_name() -> &'static str {
+        "FlutterPanel"
+    }
+    fn panel_key() -> &'static str {
+        "flutter"
+    }
+    fn position(&self, _: &Window, _: &App) -> DockPosition {
+        DockPosition::Left
+    }
+    fn position_is_valid(&self, _: DockPosition) -> bool {
+        true
+    }
+    fn set_position(&mut self, _: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
     }
-    fn default_size(&self, _: &Window, _: &App) -> gpui::Pixels { gpui::px(420.0) }
-    fn icon(&self, _: &Window, _: &App) -> Option<IconName> { Some(IconName::Debug) }
-    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> { Some("Flutter Inspector") }
-    fn toggle_action(&self) -> Box<dyn gpui::Action> { Box::new(ToggleInspector) }
-    fn activation_priority(&self) -> u32 { 8 }
+    fn default_size(&self, _: &Window, _: &App) -> gpui::Pixels {
+        gpui::px(440.0)
+    }
+    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
+        Some(IconName::Flutter)
+    }
+    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+        Some("Flutter Inspector")
+    }
+    fn toggle_action(&self) -> Box<dyn gpui::Action> {
+        Box::new(ToggleInspector)
+    }
+    fn activation_priority(&self) -> u32 {
+        8
+    }
 }
 
 impl Render for FlutterPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = snapshot_state(&self.state);
+        let running = state.worker.is_some();
+        let device_label = state
+            .selected_device
+            .as_deref()
+            .and_then(|id| state.devices.iter().find(|device| device.id == id))
+            .map(Device::label)
+            .unwrap_or_else(|| "No connected device".into());
+        let sdk_label = state
+            .version
+            .as_ref()
+            .map(FlutterVersion::summary)
+            .unwrap_or_else(|| {
+                state
+                    .sdk
+                    .as_ref()
+                    .map(|sdk| format!("Flutter SDK · {}", sdk.root.display()))
+                    .unwrap_or_else(|| "Flutter SDK not found".into())
+            });
+        let phase = state
+            .snapshot
+            .as_ref()
+            .map(|snapshot| match &snapshot.phase {
+                SessionPhase::Starting => "Starting".to_owned(),
+                SessionPhase::Running => "Running".to_owned(),
+                SessionPhase::Stopping => "Stopping".to_owned(),
+                SessionPhase::Stopped => "Stopped".to_owned(),
+                SessionPhase::Disconnected { reason } => format!("Disconnected: {reason}"),
+                SessionPhase::Failed { message } => format!("Failed: {message}"),
+            })
+            .unwrap_or_else(|| {
+                if running {
+                    "Starting".into()
+                } else {
+                    "Not running".into()
+                }
+            });
+        let mut inspector_rows = Vec::new();
+        if let Some(tree) = state.inspector.as_ref() {
+            flatten_inspector_tree(tree, 0, "0", &mut inspector_rows);
+        }
+        let selected_row_key = state.selected_inspector_node.clone();
+        let inspector_status = state.inspector_status.clone();
+        let hover_bg = cx.theme().colors().element_hover;
+        let selected_bg = cx.theme().colors().element_selected;
+        let muted_text = cx.theme().colors().text_muted;
+        let can_open_devtools = state.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.devtools_uri.is_some()
+                || snapshot
+                    .vm_service_ws_uri
+                    .as_deref()
+                    .and_then(devtools_from_vm_service)
+                    .is_some()
+        });
+        let reload_status = state
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.reload_status.short_label())
+            .unwrap_or("Idle");
+        let toggles = [
+            InspectorToggle::DebugPaint,
+            InspectorToggle::DebugPaintBaselines,
+            InspectorToggle::RepaintRainbow,
+            InspectorToggle::PerformanceOverlay,
+            InspectorToggle::InvertOversizedImages,
+            InspectorToggle::SlowAnimations,
+        ];
+
         v_flex()
             .size_full()
             .key_context("FlutterPanel")
             .track_focus(&self.focus_handle)
-            .child(h_flex().gap_1().p_2()
-                .child(IconButton::new("flutter-run", IconName::PlayFilled)
-                    .on_click(cx.listener(|this, _, _, cx| { this.refresh(cx); })))
-                .child(IconButton::new("flutter-reload", IconName::Rerun)
-                    .tooltip(Tooltip::text("Hot Reload")))
-                .child(IconButton::new("flutter-restart", IconName::HistoryRerun)
-                    .tooltip(Tooltip::text("Hot Restart")))
-                .child(IconButton::new("flutter-stop", IconName::Stop)
-                    .tooltip(Tooltip::text("Stop")))
-                .child(IconButton::new("flutter-devtools", IconName::Terminal)
-                    .tooltip(Tooltip::text("Open DevTools"))))
-            .child(Divider::horizontal().color(ui::DividerColor::Border))
-            .child(v_flex().p_2().gap_1()
-                .child(Label::new("Widget Inspector").size(LabelSize::Small))
-                .child(Label::new(self.state.inspector.as_ref()
-                    .map(|n| n.render_text())
-                    .unwrap_or_else(|| "Run a Flutter app to inspect widgets".into()))))
-            .child(v_flex().p_2().gap_1()
-                .child(Label::new("Output").size(LabelSize::Small))
-                .children(self.state.messages.iter().cloned().map(Label::new)))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .p_2()
+                    .child(
+                        Button::new("flutter-run", "Run")
+                            .start_icon(ui::Icon::new(IconName::PlayFilled))
+                            .disabled(running)
+                            .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
+                    )
+                    .child(
+                        Button::new("flutter-hot-reload", "Reload")
+                            .start_icon(ui::Icon::new(IconName::Rerun))
+                            .disabled(!running)
+                            .on_click(cx.listener(|this, _, _, cx| this.hot_reload(cx))),
+                    )
+                    .child(
+                        Button::new("flutter-hot-restart", "Restart")
+                            .start_icon(ui::Icon::new(IconName::HistoryRerun))
+                            .disabled(!running)
+                            .on_click(cx.listener(|this, _, _, cx| this.hot_restart(cx))),
+                    )
+                    .child(
+                        IconButton::new("flutter-stop", IconName::Stop)
+                            .aria_label("Stop Flutter app")
+                            .disabled(!running)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                            .tooltip(Tooltip::text("Stop Flutter app")),
+                    ),
+            )
+            .child(Divider::horizontal().color(DividerColor::Border))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .child(Label::new(sdk_label).size(LabelSize::Small))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("flutter-device", format!("Device: {device_label}"))
+                                    .label_size(LabelSize::Small)
+                                    .disabled(state.devices.is_empty() || running)
+                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_device(cx)))
+                                    .tooltip(Tooltip::text(
+                                        "Click to select the next connected Flutter device",
+                                    )),
+                            )
+                            .child(
+                                Button::new("flutter-refresh-devices", "Refresh Devices")
+                                    .label_size(LabelSize::Small)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.refresh_devices(cx)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Label::new(format!("Status: {phase} · Reload: {reload_status}"))
+                            .size(LabelSize::Small),
+                    )
+                    .when_some(state.root.as_ref(), |this, root| {
+                        this.child(
+                            Label::new(format!("Project: {}", root.display()))
+                                .size(LabelSize::Small),
+                        )
+                    }),
+            )
+            .child(Divider::horizontal().color(DividerColor::Border))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .p_2()
+                    .child(
+                        Button::new("flutter-inspect", "Refresh Widget Tree")
+                            .label_size(LabelSize::Small)
+                            .disabled(
+                                !state
+                                    .snapshot
+                                    .as_ref()
+                                    .is_some_and(SessionSnapshot::is_running),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.inspect(cx))),
+                    )
+                    .child(
+                        Button::new("flutter-devtools", "Open DevTools")
+                            .label_size(LabelSize::Small)
+                            .disabled(!can_open_devtools)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_devtools(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .px_2()
+                    .children(toggles.into_iter().map(|toggle| {
+                        let enabled = state
+                            .inspector_toggles
+                            .get(&toggle)
+                            .copied()
+                            .unwrap_or(false);
+                        Button::new(
+                            format!("flutter-toggle-{:?}", toggle),
+                            format!("{}: {}", toggle.label(), if enabled { "On" } else { "Off" }),
+                        )
+                        .label_size(LabelSize::Small)
+                        .disabled(
+                            !state
+                                .snapshot
+                                .as_ref()
+                                .is_some_and(SessionSnapshot::is_running),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_inspector_extension(toggle, cx)
+                        }))
+                    })),
+            )
+            .child(Divider::horizontal().color(DividerColor::Border))
+            .child(
+                v_flex()
+                    .id("flutter-widget-tree")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .pb_1()
+                            .child(Label::new("Widget Inspector").size(LabelSize::Small))
+                            .when_some(inspector_status, |this, status| {
+                                this.child(
+                                    Label::new(status)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                            }),
+                    )
+                    .when(inspector_rows.is_empty(), |this| {
+                        this.child(
+                            Label::new(
+                                "No widget tree yet. Start the app, then refresh the Inspector.",
+                            )
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                    })
+                    .children(inspector_rows.into_iter().enumerate().map(|(index, node)| {
+                        let is_selected = selected_row_key.as_ref() == Some(&node.row_key);
+                        let indent = px((node.depth as f32) * 12.0);
+                        let location_label = node
+                            .creation_location
+                            .as_ref()
+                            .map(CreationLocation::location_label);
+                        let tooltip_text: SharedString = match &location_label {
+                            Some(loc) => format!("Jump to {loc}").into(),
+                            None => "No source location available for this widget".into(),
+                        };
+                        let label_color = if is_selected {
+                            Color::Default
+                        } else if node.created_by_local_project {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        };
+                        let display_desc = (node.description != node.name
+                            && !node.description.is_empty())
+                        .then(|| node.description.clone());
+                        let click_node = node.clone();
+                        h_flex()
+                            .id(("flutter-inspector-row", index))
+                            .w_full()
+                            .pl(indent + px(4.0))
+                            .pr_2()
+                            .py_0p5()
+                            .gap_2()
+                            .justify_between()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(is_selected, |this| this.bg(selected_bg))
+                            .hover(move |style| style.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_inspector_node(click_node.clone(), window, cx);
+                            }))
+                            .tooltip(Tooltip::text(tooltip_text))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        Label::new(node.name)
+                                            .size(LabelSize::Small)
+                                            .color(label_color),
+                                    )
+                                    .when_some(display_desc, |this, desc| {
+                                        this.child(
+                                            Label::new(format!("— {desc}"))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(muted_text)
+                                    .when_some(location_label, |this, loc| this.child(loc)),
+                            )
+                    })),
+            )
+            .child(Divider::horizontal().color(DividerColor::Border))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .p_2()
+                    .child(
+                        Button::new("flutter-pub-get", "Pub Get")
+                            .label_size(LabelSize::Small)
+                            .disabled(state.command_busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.run_pub(PubAction::Get, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("flutter-pub-upgrade", "Upgrade")
+                            .label_size(LabelSize::Small)
+                            .disabled(state.command_busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.run_pub(PubAction::Upgrade, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("flutter-pub-outdated", "Outdated")
+                            .label_size(LabelSize::Small)
+                            .disabled(state.command_busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.run_pub(PubAction::Outdated, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("flutter-doctor", "Doctor")
+                            .label_size(LabelSize::Small)
+                            .disabled(state.command_busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.doctor(cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("flutter-output")
+                    .h(px(150.))
+                    .min_h(px(100.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_1()
+                    .child(Label::new("Flutter Output").size(LabelSize::Small))
+                    .children(
+                        state
+                            .logs
+                            .iter()
+                            .cloned()
+                            .map(|line| Label::new(line).size(LabelSize::Small)),
+                    ),
+            )
     }
 }
 
 pub fn init(cx: &mut App) {
-    cx.observe_new(|workspace: &mut Workspace, _, _cx| {
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
-            .register_action(|workspace, _: &Run, window, cx| {
-                workspace.toggle_panel_focus::<FlutterPanel>(window, cx);
+            .register_action(|workspace, _: &Run, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.run(cx));
+                }
             })
             .register_action(|workspace, _: &ToggleInspector, window, cx| {
                 workspace.toggle_panel_focus::<FlutterPanel>(window, cx);
             })
-            .register_action(|_, _: &HotReload, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &HotReload, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.hot_reload(cx));
+                }
             })
-            .register_action(|_, _: &HotRestart, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &HotRestart, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.hot_restart(cx));
+                }
             })
-            .register_action(|_, _: &Stop, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &Stop, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.stop(cx));
+                }
             })
-            .register_action(|_, _: &OpenDevTools, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &OpenDevTools, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.open_devtools(cx));
+                }
             })
-            .register_action(|_, _: &PubGet, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &PubGet, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.run_pub(PubAction::Get, cx));
+                }
             })
-            .register_action(|_, _: &PubUpgrade, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &PubUpgrade, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.run_pub(PubAction::Upgrade, cx));
+                }
             })
-            .register_action(|_, _: &PubOutdated, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &PubOutdated, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.run_pub(PubAction::Outdated, cx));
+                }
             })
-            .register_action(|_, _: &Doctor, _, cx| {
-                cx.notify();
+            .register_action(|workspace, _: &Doctor, _, cx| {
+                if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.doctor(cx));
+                }
             });
-    }).detach();
+    })
+    .detach();
 }
 
 pub fn register_workspace(
@@ -225,14 +1336,20 @@ pub fn register_workspace(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let panel = FlutterPanel::load(workspace, cx);
+    let shared = panel.read(cx).state.clone();
     let status = cx.new(|_| FlutterStatusItem {
         workspace: workspace.weak_handle(),
-        state: UiState::default(),
+        state: shared,
     });
     workspace.status_bar().update(cx, |status_bar, cx| {
-        status_bar.add_right_item(status, window, cx);
+        status_bar.add_right_item(status.clone(), window, cx);
     });
+    workspace.add_panel(panel.clone(), window, cx);
 
-    let panel = FlutterPanel::load(workspace.weak_handle(), cx);
-    workspace.add_panel(panel, window, cx);
+    let workspace_entity = cx.entity();
+    panel.update(cx, |panel, panel_cx| {
+        panel.attach_workspace_events(&workspace_entity, window, panel_cx);
+        panel.install_poll_task(window, status.downgrade(), panel_cx);
+    });
 }

@@ -649,7 +649,51 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         });
 
         #[cfg(feature = "flutter_support")]
-        flutter::register_workspace(workspace, window, cx);
+        {
+            flutter::set_source_opener(
+                cx,
+                std::sync::Arc::new(|workspace, path, line, column, window, cx| {
+                    let options = workspace::OpenOptions {
+                        focus: Some(true),
+                        ..Default::default()
+                    };
+                    let task = workspace.open_abs_path(path, options, window, cx);
+                    cx.spawn_in(window, async move |_, cx| {
+                        let item = match task.await {
+                            Ok(item) => item,
+                            Err(error) => {
+                                log::warn!(
+                                    "Flutter inspector failed to open source location: {error:#}"
+                                );
+                                return;
+                            }
+                        };
+                        let Some(editor) = item.downcast::<Editor>() else {
+                            return;
+                        };
+                        if let Err(error) = editor.downgrade().update_in(cx, |editor, window, cx| {
+                            let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+                                return;
+                            };
+                            let snapshot = buffer.read(cx).snapshot();
+                            let max_row = snapshot.max_point().row;
+                            let row = line.saturating_sub(1).min(max_row);
+                            let line_len = snapshot.line_len(row);
+                            let col = column.saturating_sub(1).min(line_len);
+                            let start = language::Point::new(row, col);
+                            let end = language::Point::new(row, line_len);
+                            editor.go_to_singleton_buffer_range(start..end, window, cx);
+                        }) {
+                            log::warn!(
+                                "Flutter inspector failed to highlight source location: {error:#}"
+                            );
+                        }
+                    })
+                    .detach();
+                }),
+            );
+            flutter::register_workspace(workspace, window, cx);
+        }
 
         let panels_task = initialize_panels(window, cx);
         workspace.set_panels_task(panels_task);

@@ -143,6 +143,7 @@ pub enum IconName {
     Filter,
     FilterFunnel,
     Flame,
+    Flutter,
     FoldVertical,
     Folder,
     FolderAdd,

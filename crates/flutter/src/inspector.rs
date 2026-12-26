@@ -8,9 +8,11 @@
 //! [`unwrap_service_result`] normalizes.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use url::Url;
 
 pub mod extensions {
     pub const DEBUG_PAINT: &str = "ext.flutter.debugPaint";
@@ -118,6 +120,74 @@ fn format_diagnostic_value(value: &Value) -> String {
     }
 }
 
+fn default_column() -> u32 {
+    1
+}
+
+/// Source location where a widget was constructed, from `creationLocation` in
+/// Flutter Inspector responses. Line and column are 1-indexed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreationLocation {
+    pub file: String,
+    pub line: u32,
+    #[serde(default = "default_column")]
+    pub column: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl CreationLocation {
+    fn from_value(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let file = object
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|file| !file.is_empty())?
+            .to_string();
+        let line = object.get("line").and_then(Value::as_u64)?;
+        let line = u32::try_from(line).ok().filter(|line| *line > 0)?;
+        let column = object
+            .get("column")
+            .and_then(Value::as_u64)
+            .and_then(|column| u32::try_from(column).ok())
+            .filter(|column| *column > 0)
+            .unwrap_or(1);
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        Some(Self {
+            file,
+            line,
+            column,
+            name,
+        })
+    }
+
+    pub fn file_path(&self, project_root: Option<&Path>) -> Option<PathBuf> {
+        if self.file.starts_with("file://") {
+            return Url::parse(&self.file).ok()?.to_file_path().ok();
+        }
+        let path = PathBuf::from(&self.file);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            project_root.map(|root| root.join(&path)).or(Some(path))
+        }
+    }
+
+    pub fn location_label(&self) -> String {
+        let filename = self
+            .file
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.file);
+        format!("{filename}:{}:{}", self.line, self.column)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct InspectorNode {
     /// Opaque id used with `setSelectionById`, `getChildren…`, `getProperties`.
@@ -131,6 +201,8 @@ pub struct InspectorNode {
     pub created_by_local_project: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_location: Option<CreationLocation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<DiagnosticProperty>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -208,6 +280,9 @@ impl InspectorNode {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             location_id: string_or_number("locationId"),
+            creation_location: object
+                .get("creationLocation")
+                .and_then(CreationLocation::from_value),
             properties,
             children,
         })
@@ -756,5 +831,36 @@ mod tests {
         assert!(parse_properties(&serde_json::json!({"result": "[]"}))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn parses_creation_location_when_present_and_handles_missing() {
+        let with_location = serde_json::json!({
+            "description": "HomePage",
+            "valueId": "inspector-10",
+            "createdByLocalProject": true,
+            "creationLocation": {
+                "file": "file:///tmp/my%20app/lib/main.dart",
+                "line": 42,
+                "column": 12,
+                "name": "HomePage"
+            },
+            "children": [
+                {
+                    "description": "Text",
+                    "valueId": "inspector-11"
+                }
+            ]
+        });
+        let node = parse_widget_tree(&with_location).unwrap();
+        let location = node.creation_location.as_ref().unwrap();
+        assert_eq!(location.line, 42);
+        assert_eq!(location.column, 12);
+        assert_eq!(location.location_label(), "main.dart:42:12");
+        assert_eq!(
+            location.file_path(None).unwrap(),
+            PathBuf::from("/tmp/my app/lib/main.dart")
+        );
+        assert!(node.children[0].creation_location.is_none());
     }
 }

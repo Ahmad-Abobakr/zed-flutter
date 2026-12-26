@@ -26,4 +26,4 @@ pub mod sdk;
 pub mod ui;
 
 #[cfg(feature = "ui")]
-pub use ui::{init, register_workspace};
+pub use ui::{SourceOpener, init, register_workspace, set_source_opener};
