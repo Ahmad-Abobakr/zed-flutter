@@ -31,6 +31,8 @@ pub mod extensions {
     pub const INSPECTOR_GET_PROPERTIES: &str = "ext.flutter.inspector.getProperties";
     pub const INSPECTOR_SET_SELECTION_BY_ID: &str = "ext.flutter.inspector.setSelectionById";
     pub const INSPECTOR_GET_SELECTED_WIDGET: &str = "ext.flutter.inspector.getSelectedWidget";
+    pub const INSPECTOR_GET_SELECTED_SUMMARY_WIDGET: &str =
+        "ext.flutter.inspector.getSelectedSummaryWidget";
     pub const INSPECTOR_GET_PARENT_CHAIN: &str = "ext.flutter.inspector.getParentChain";
     pub const INSPECTOR_DISPOSE_GROUP: &str = "ext.flutter.inspector.disposeGroup";
     pub const INSPECTOR_IS_WIDGET_TREE_READY: &str = "ext.flutter.inspector.isWidgetTreeReady";

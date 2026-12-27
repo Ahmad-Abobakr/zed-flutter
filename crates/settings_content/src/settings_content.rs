@@ -399,6 +399,9 @@ pub struct SettingsContent {
     /// Configuration for Diagnostics-related features.
     pub diagnostics: Option<DiagnosticsSettingsContent>,
 
+    /// Configuration for native Flutter tooling features.
+    pub flutter: Option<FlutterSettingsContent>,
+
     /// Configuration for Git-related features
     pub git: Option<GitSettings>,
 
@@ -576,6 +579,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
     options: {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
+        flutter,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
@@ -1550,6 +1554,102 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<PixelSetting>,
+}
+
+/// Configuration for native Flutter tooling features.
+///
+/// Runtime loading lives in `crates/flutter/src/settings.rs`; keep field names,
+/// enum variants, and defaults in sync when changing this block.
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug, JsonSchema, MergeFrom)]
+pub struct FlutterSettingsContent {
+    /// Explicit Flutter SDK root path. Overrides `FLUTTER_ROOT` and `PATH`,
+    /// though a project-local FVM SDK still takes precedence.
+    pub sdk_path: Option<String>,
+    /// Policy for automatic hot reload/restart when a Dart file is saved.
+    ///
+    /// Default: "manual_only"
+    pub hot_reload_on_save: Option<FlutterHotReloadOnSaveContent>,
+    /// Debounce window in milliseconds before a save-triggered reload is issued.
+    ///
+    /// Default: 350
+    pub reload_debounce_ms: Option<u64>,
+    /// Automatically refresh the widget tree when a Flutter app starts.
+    ///
+    /// Default: false
+    pub auto_open_inspector: Option<bool>,
+    /// How Flutter DevTools should be opened.
+    ///
+    /// Default: "external_browser"
+    pub devtools_launch_mode: Option<FlutterDevToolsLaunchModeContent>,
+    /// Show lightweight closing labels for multi-line widget constructors.
+    ///
+    /// Default: true
+    pub show_closing_labels: Option<bool>,
+    /// Poll connected devices in the background.
+    ///
+    /// Default: true
+    pub device_polling: Option<bool>,
+    /// Device polling interval in milliseconds.
+    ///
+    /// Default: 5000
+    pub device_poll_interval_ms: Option<u64>,
+    /// Show the SDK/device chip in the status bar.
+    ///
+    /// Default: true
+    pub show_device_status_item: Option<bool>,
+    /// Start the app paused when a launch configuration asks for it.
+    ///
+    /// Default: false
+    pub start_paused: Option<bool>,
+    /// Name of the launch configuration used by "Run Flutter".
+    pub launch_configuration: Option<String>,
+    /// Extra arguments appended to every `flutter run`.
+    pub run_args: Option<Vec<String>>,
+    /// The dock position of the Flutter panel.
+    ///
+    /// Default: "left"
+    pub dock: Option<DockPosition>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FlutterHotReloadOnSaveContent {
+    Off,
+    Reload,
+    Restart,
+    #[default]
+    ManualOnly,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FlutterDevToolsLaunchModeContent {
+    #[default]
+    ExternalBrowser,
+    Docked,
 }
 
 /// The settings for the image viewer.

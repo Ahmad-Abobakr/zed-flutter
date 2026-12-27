@@ -650,6 +650,16 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
 
         #[cfg(feature = "flutter_support")]
         {
+            let fs = app_state.fs.clone();
+            flutter::set_dock_position_setter(
+                cx,
+                std::sync::Arc::new(move |position, cx| {
+                    let dock_position = position.into();
+                    settings::update_settings_file(fs.clone(), cx, move |settings, _| {
+                        settings.flutter.get_or_insert_default().dock = Some(dock_position);
+                    });
+                }),
+            );
             flutter::set_source_opener(
                 cx,
                 std::sync::Arc::new(|workspace, path, line, column, window, cx| {
@@ -680,7 +690,11 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                             let row = line.saturating_sub(1).min(max_row);
                             let line_len = snapshot.line_len(row);
                             let col = column.saturating_sub(1).min(line_len);
-                            let start = language::Point::new(row, col);
+                            let start = if col >= line_len {
+                                language::Point::new(row, 0)
+                            } else {
+                                language::Point::new(row, col)
+                            };
                             let end = language::Point::new(row, line_len);
                             editor.go_to_singleton_buffer_range(start..end, window, cx);
                         }) {
@@ -693,6 +707,81 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                 }),
             );
             flutter::register_workspace(workspace, window, cx);
+
+            // Watch buffer saves directly: unlike workspace::Event::UserSavedItem,
+            // this fires for both manual saves and autosave, and gives us the
+            // absolute path for the Flutter reload-on-save filter.
+            let project = workspace.project().clone();
+            let buffer_store = project.read(cx).buffer_store().clone();
+            let workspace_weak = workspace.weak_handle();
+            let watcher = cx.new(|cx| {
+                struct FlutterSaveWatcher {
+                    _buffer_store_sub: gpui::Subscription,
+                    buffer_subs: collections::HashMap<language::BufferId, gpui::Subscription>,
+                }
+
+                fn watch_buffer(
+                    buffer: &Entity<language::Buffer>,
+                    workspace_weak: &WeakEntity<Workspace>,
+                    buffer_subs: &mut collections::HashMap<language::BufferId, gpui::Subscription>,
+                    cx: &mut Context<FlutterSaveWatcher>,
+                ) {
+                    let buffer_id = buffer.read(cx).remote_id();
+                    if buffer_subs.contains_key(&buffer_id) {
+                        return;
+                    }
+                    let workspace_weak = workspace_weak.clone();
+                    let sub = cx.subscribe(
+                        buffer,
+                        move |_, buffer, event: &language::BufferEvent, cx| {
+                            if !matches!(event, language::BufferEvent::Saved) {
+                                return;
+                            }
+                            let Some(file) = buffer.read(cx).file().and_then(|file| file.as_local())
+                            else {
+                                return;
+                            };
+                            let abs_path = file.abs_path(cx);
+                            if let Some(workspace) = workspace_weak.upgrade() {
+                                workspace.update(cx, |workspace, cx| {
+                                    flutter::notify_file_saved(workspace, abs_path, cx);
+                                });
+                            }
+                        },
+                    );
+                    buffer_subs.insert(buffer_id, sub);
+                }
+
+                let mut buffer_subs = collections::HashMap::default();
+                let existing_buffers = buffer_store.read(cx).buffers().collect::<Vec<_>>();
+                for buffer in existing_buffers {
+                    watch_buffer(&buffer, &workspace_weak, &mut buffer_subs, cx);
+                }
+                let buffer_store_sub = cx.subscribe(
+                    &buffer_store,
+                    move |this: &mut FlutterSaveWatcher,
+                          _,
+                          event: &project::buffer_store::BufferStoreEvent,
+                          cx| match event {
+                        project::buffer_store::BufferStoreEvent::BufferAdded(buffer) => {
+                            watch_buffer(buffer, &workspace_weak, &mut this.buffer_subs, cx);
+                        }
+                        project::buffer_store::BufferStoreEvent::BufferDropped(buffer_id) => {
+                            this.buffer_subs.remove(buffer_id);
+                        }
+                        _ => {}
+                    },
+                );
+                FlutterSaveWatcher {
+                    _buffer_store_sub: buffer_store_sub,
+                    buffer_subs,
+                }
+            });
+            let workspace_entity = cx.entity();
+            cx.observe_release(&workspace_entity, move |_, _, _| {
+                drop(watcher);
+            })
+            .detach();
         }
 
         let panels_task = initialize_panels(window, cx);

@@ -7,11 +7,11 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, Render,
-    SharedString, Subscription, Task, WeakEntity, Window, actions, prelude::*,
+    SharedString, Task, WeakEntity, Window, actions, prelude::*,
 };
 use ui::{
     Button, ButtonCommon, Clickable, Divider, DividerColor, IconButton, IconName, Label, LabelSize,
@@ -25,7 +25,7 @@ use crate::devtools::devtools_from_vm_service;
 use crate::diagnostics::run_doctor;
 use crate::inspector::{
     CreationLocation, InspectorNode, InspectorToggle, extensions, object_group_params,
-    parse_widget_tree,
+    parse_widget_tree, selection_by_id_params,
 };
 use crate::project::FlutterProject;
 use crate::pub_actions::{PubAction, run_pub_action};
@@ -34,7 +34,7 @@ use crate::sdk::{FlutterSdk, FlutterVersion, query_version, resolve};
 use crate::session::{
     FlutterRunSpec, FlutterSession, RequestKind, SessionEvent, SessionPhase, SessionSnapshot,
 };
-use crate::settings::{FlutterSettings, HotReloadOnSave};
+use crate::settings::{FlutterDockPosition, FlutterSettings, HotReloadOnSave};
 
 const MAX_LOG_LINES: usize = 300;
 const INSPECTOR_OBJECT_GROUP: &str = "zed-flutter-inspector";
@@ -69,17 +69,49 @@ pub type SourceOpener = Arc<
     dyn Fn(&mut Workspace, PathBuf, u32, u32, &mut Window, &mut Context<Workspace>) + Send + Sync,
 >;
 
-struct SourceOpenerGlobal(SourceOpener);
+pub type DockPositionSetter = Arc<dyn Fn(DockPosition, &mut App) + Send + Sync>;
 
+struct SourceOpenerGlobal(SourceOpener);
 impl gpui::Global for SourceOpenerGlobal {}
+
+struct DockPositionSetterGlobal(DockPositionSetter);
+impl gpui::Global for DockPositionSetterGlobal {}
 
 pub fn set_source_opener(cx: &mut App, opener: SourceOpener) {
     cx.set_global(SourceOpenerGlobal(opener));
 }
 
+pub fn set_dock_position_setter(cx: &mut App, setter: DockPositionSetter) {
+    cx.set_global(DockPositionSetterGlobal(setter));
+}
+
+#[derive(Clone)]
+struct PendingSourceJump {
+    row_key: SharedString,
+    file_path: PathBuf,
+    line: u32,
+    column: u32,
+    status_label: SharedString,
+}
+
+fn to_dock_position(position: FlutterDockPosition) -> DockPosition {
+    match position {
+        FlutterDockPosition::Left => DockPosition::Left,
+        FlutterDockPosition::Right => DockPosition::Right,
+        FlutterDockPosition::Bottom => DockPosition::Bottom,
+    }
+}
+
+fn load_initial_dock_position(root: Option<&Path>) -> DockPosition {
+    FlutterSettings::load(root)
+        .map(|settings| to_dock_position(settings.dock))
+        .unwrap_or(DockPosition::Left)
+}
+
 #[derive(Clone)]
 struct FlattenedInspectorNode {
     row_key: SharedString,
+    node_id: Option<String>,
     depth: usize,
     name: SharedString,
     description: SharedString,
@@ -101,6 +133,7 @@ fn flatten_inspector_tree(
         .into();
     out.push(FlattenedInspectorNode {
         row_key,
+        node_id: node.id.clone(),
         depth,
         name: node.name.clone().into(),
         description: node.description.clone().into(),
@@ -126,6 +159,8 @@ struct UiState {
     selected_inspector_node: Option<SharedString>,
     inspector_status: Option<SharedString>,
     inspector_toggles: HashMap<InspectorToggle, bool>,
+    show_debug_toggles: bool,
+    pending_source_jump: Option<PendingSourceJump>,
     logs: VecDeque<SharedString>,
     worker: Option<mpsc::Sender<WorkerCommand>>,
     command_busy: bool,
@@ -137,6 +172,7 @@ enum WorkerCommand {
     Reload(ReloadKind),
     Stop,
     RefreshInspector,
+    SelectNode(String),
     Toggle(InspectorToggle, bool),
     Save(PathBuf, HotReloadOnSave),
 }
@@ -285,21 +321,22 @@ impl StatusItemView for FlutterStatusItem {
 pub struct FlutterPanel {
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
+    dock_position: DockPosition,
     state: SharedState,
-    _save_subscription: Option<Subscription>,
     _poll_task: Option<Task<()>>,
 }
 
 impl FlutterPanel {
     pub fn load(workspace: &Workspace, cx: &mut App) -> Entity<Self> {
         let initial = initial_state(workspace, cx);
+        let dock_position = load_initial_dock_position(initial.root.as_deref());
         let state = Arc::new(Mutex::new(initial));
         let workspace_handle = workspace.weak_handle();
         let panel = cx.new(|cx| Self {
             focus_handle: cx.focus_handle(),
             workspace: workspace_handle,
+            dock_position,
             state: state.clone(),
-            _save_subscription: None,
             _poll_task: None,
         });
         let current = snapshot_state(&state);
@@ -448,7 +485,9 @@ impl FlutterPanel {
                     cx.notify();
                     return;
                 }
-                let next = current.map(|index| (index + 1) % runnable_devices.len()).unwrap_or(0);
+                let next = current
+                    .map(|index| (index + 1) % runnable_devices.len())
+                    .unwrap_or(0);
                 let selected = runnable_devices[next].clone();
                 state.selected_device = Some(selected.id.clone());
                 push_log(&mut state, format!("Selected device: {}", selected.label()));
@@ -516,8 +555,53 @@ impl FlutterPanel {
         };
 
         if let Ok(mut state) = self.state.lock() {
-            state.selected_inspector_node = Some(node.row_key);
+            state.selected_inspector_node = Some(node.row_key.clone());
             state.inspector_status = status_message;
+        }
+        if let Some(node_id) = node.node_id {
+            if snapshot_state(&self.state).worker.is_some() {
+                self.send(WorkerCommand::SelectNode(node_id), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_debug_toggles_section(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.show_debug_toggles = !state.show_debug_toggles;
+        }
+        cx.notify();
+    }
+
+    fn apply_pending_source_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jump = if let Ok(mut state) = self.state.lock() {
+            state.pending_source_jump.take()
+        } else {
+            None
+        };
+        let Some(jump) = jump else {
+            return;
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.selected_inspector_node = Some(jump.row_key);
+            state.inspector_status = Some(jump.status_label);
+        }
+        if let Some(workspace) = self.workspace.upgrade() {
+            if let Some(opener) = cx
+                .try_global::<SourceOpenerGlobal>()
+                .map(|global| global.0.clone())
+            {
+                workspace.update(cx, |workspace, cx| {
+                    opener(
+                        workspace,
+                        jump.file_path,
+                        jump.line,
+                        jump.column,
+                        window,
+                        cx,
+                    );
+                });
+            }
         }
         cx.notify();
     }
@@ -646,48 +730,27 @@ impl FlutterPanel {
             .ok();
     }
 
+    /// Called by the workspace buffer-save watcher registered in `zed.rs`.
+    /// Buffer `Saved` events cover both manual saves and autosave.
     fn saved_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let settings = snapshot_state(&self.state)
-            .root
+        let root = snapshot_state(&self.state).root;
+        let settings = root
             .as_deref()
             .and_then(|root| FlutterSettings::load(Some(root)).ok())
+            .or_else(|| FlutterSettings::load(None).ok())
             .unwrap_or_default();
-        let Some(root) = snapshot_state(&self.state).root else {
-            return;
+        let resolved_path = match (&root, path.is_relative()) {
+            (Some(root), true) => root.join(&path),
+            _ => path,
         };
-        if !is_reload_relevant_path(&path, Some(&root)) {
+        if !is_reload_relevant_path(&resolved_path, root.as_deref()) {
+            return;
+        }
+        if snapshot_state(&self.state).worker.is_none() {
             return;
         }
         let policy = settings.hot_reload_on_save;
-        self.send(WorkerCommand::Save(path, policy), cx);
-    }
-
-    fn attach_workspace_events(
-        &mut self,
-        workspace: &Entity<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let panel = cx.weak_entity();
-        self._save_subscription = Some(cx.subscribe_in(
-            workspace,
-            window,
-            move |_, _, event: &workspace::Event, window, cx| {
-                let workspace::Event::UserSavedItem { item, .. } = event else {
-                    return;
-                };
-                let Some(item) = item.upgrade() else { return };
-                let Some(project_path) = item.project_path(cx) else {
-                    return;
-                };
-                let Some(panel_view) = panel.upgrade() else {
-                    return;
-                };
-                let path = project_path.path.as_std_path().to_path_buf();
-                panel_view.update(cx, |panel, cx| panel.saved_file(path, cx));
-                let _ = window;
-            },
-        ));
+        self.send(WorkerCommand::Save(resolved_path, policy), cx);
     }
 
     fn install_poll_task(
@@ -702,7 +765,13 @@ impl FlutterPanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                if panel.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                if panel
+                    .update_in(cx, |panel, window, cx| {
+                        panel.apply_pending_source_jump(window, cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
                 if status.update_in(cx, |_, _, cx| cx.notify()).is_err() {
@@ -745,6 +814,10 @@ fn run_session(
     }
 
     let mut stopping = false;
+    let mut select_widget_mode = false;
+    let mut selection_poll_in_flight = false;
+    let mut last_selection_poll = Instant::now();
+    let mut last_auto_jump_key: Option<String> = None;
     while session.is_process_alive() {
         while let Ok(command) = commands.try_recv() {
             match command {
@@ -756,6 +829,7 @@ fn run_session(
                 },
                 WorkerCommand::Stop => {
                     stopping = true;
+                    select_widget_mode = false;
                     if let Err(error) = session.request_stop() {
                         session.kill();
                         push_log_locked(
@@ -775,6 +849,15 @@ fn run_session(
                         push_log_locked(&shared, format!("Inspector request failed: {error}"));
                     }
                 }
+                WorkerCommand::SelectNode(node_id) => {
+                    let params = selection_by_id_params(INSPECTOR_OBJECT_GROUP, &node_id);
+                    if let Err(error) = session.request_service_extension(
+                        extensions::INSPECTOR_SET_SELECTION_BY_ID,
+                        params,
+                    ) {
+                        push_log_locked(&shared, format!("Widget selection sync failed: {error}"));
+                    }
+                }
                 WorkerCommand::Toggle(toggle, enabled) => {
                     if let Err(error) = session
                         .request_service_extension(toggle.extension_name(), toggle.params(enabled))
@@ -783,16 +866,27 @@ fn run_session(
                             &shared,
                             format!("{} toggle failed: {error}", toggle.label()),
                         );
-                    } else if let Ok(mut state) = shared.lock() {
-                        state.inspector_toggles.insert(toggle, enabled);
-                        push_log(
-                            &mut state,
-                            format!(
-                                "{} {}",
-                                toggle.label(),
-                                if enabled { "enabled" } else { "disabled" }
-                            ),
-                        );
+                    } else {
+                        if toggle == InspectorToggle::SelectWidgetMode {
+                            select_widget_mode = enabled;
+                            selection_poll_in_flight = false;
+                            if enabled {
+                                last_selection_poll = Instant::now() - Duration::from_secs(1);
+                            } else {
+                                last_auto_jump_key = None;
+                            }
+                        }
+                        if let Ok(mut state) = shared.lock() {
+                            state.inspector_toggles.insert(toggle, enabled);
+                            push_log(
+                                &mut state,
+                                format!(
+                                    "{} {}",
+                                    toggle.label(),
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                            );
+                        }
                     }
                 }
                 WorkerCommand::Save(path, policy) => {
@@ -804,6 +898,25 @@ fn run_session(
                     }
                 }
             }
+        }
+
+        if select_widget_mode
+            && !stopping
+            && session.snapshot().is_running()
+            && !selection_poll_in_flight
+            && last_selection_poll.elapsed() >= Duration::from_millis(400)
+        {
+            let params = object_group_params(INSPECTOR_OBJECT_GROUP, None);
+            if session
+                .request_service_extension(
+                    extensions::INSPECTOR_GET_SELECTED_SUMMARY_WIDGET,
+                    params,
+                )
+                .is_ok()
+            {
+                selection_poll_in_flight = true;
+            }
+            last_selection_poll = Instant::now();
         }
 
         if let Err(error) = session.tick() {
@@ -834,8 +947,69 @@ fn run_session(
                 SessionEvent::ProtocolError(error) => {
                     push_log_locked(&shared, format!("Flutter protocol: {error}"))
                 }
-                SessionEvent::RequestFailed { method, error, .. } => {
-                    push_log_locked(&shared, format!("{method} failed: {error}"));
+                SessionEvent::RequestFailed {
+                    kind,
+                    method,
+                    error,
+                    ..
+                } => {
+                    if matches!(
+                        kind,
+                        RequestKind::ServiceExtension(name)
+                            if name == extensions::INSPECTOR_GET_SELECTED_SUMMARY_WIDGET
+                                || name == extensions::INSPECTOR_GET_SELECTED_WIDGET
+                    ) {
+                        selection_poll_in_flight = false;
+                    } else {
+                        push_log_locked(&shared, format!("{method} failed: {error}"));
+                    }
+                }
+                SessionEvent::RequestCompleted {
+                    kind: RequestKind::ServiceExtension(method),
+                    result,
+                    ..
+                } if method == extensions::INSPECTOR_GET_SELECTED_SUMMARY_WIDGET
+                    || method == extensions::INSPECTOR_GET_SELECTED_WIDGET =>
+                {
+                    selection_poll_in_flight = false;
+                    if let Ok(node) = parse_widget_tree(result) {
+                        let jump_key = match (&node.id, &node.creation_location) {
+                            (Some(id), Some(loc)) => {
+                                format!("{id}:{}:{}:{}", loc.file, loc.line, loc.column)
+                            }
+                            (None, Some(loc)) => {
+                                format!("{}:{}:{}", loc.file, loc.line, loc.column)
+                            }
+                            (Some(id), None) => id.clone(),
+                            (None, None) => node.name.clone(),
+                        };
+                        if last_auto_jump_key.as_deref() != Some(jump_key.as_str()) {
+                            last_auto_jump_key = Some(jump_key.clone());
+                            let row_key: SharedString =
+                                node.id.clone().unwrap_or_else(|| jump_key.clone()).into();
+                            if let Some(location) = node.creation_location.as_ref() {
+                                if let Some(file_path) =
+                                    location.file_path(Some(&spec.project_root))
+                                {
+                                    let status_label: SharedString =
+                                        location.location_label().into();
+                                    if let Ok(mut state) = shared.lock() {
+                                        state.pending_source_jump = Some(PendingSourceJump {
+                                            row_key,
+                                            file_path,
+                                            line: location.line,
+                                            column: location.column,
+                                            status_label,
+                                        });
+                                    }
+                                }
+                            } else if let Ok(mut state) = shared.lock() {
+                                state.selected_inspector_node = Some(row_key);
+                                state.inspector_status =
+                                    Some(format!("No source location for {}", node.name).into());
+                            }
+                        }
+                    }
                 }
                 SessionEvent::RequestCompleted {
                     kind: RequestKind::ServiceExtension(method),
@@ -910,16 +1084,29 @@ impl Panel for FlutterPanel {
         "flutter"
     }
     fn position(&self, _: &Window, _: &App) -> DockPosition {
-        DockPosition::Left
+        self.dock_position
     }
     fn position_is_valid(&self, _: DockPosition) -> bool {
         true
     }
-    fn set_position(&mut self, _: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_position == position {
+            return;
+        }
+        self.dock_position = position;
+        if let Some(setter) = cx
+            .try_global::<DockPositionSetterGlobal>()
+            .map(|global| global.0.clone())
+        {
+            setter(position, cx);
+        }
         cx.notify();
     }
     fn default_size(&self, _: &Window, _: &App) -> gpui::Pixels {
-        gpui::px(440.0)
+        match self.dock_position {
+            DockPosition::Left | DockPosition::Right => gpui::px(380.0),
+            DockPosition::Bottom => gpui::px(280.0),
+        }
     }
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
         Some(IconName::Flutter)
@@ -1005,12 +1192,220 @@ impl Render for FlutterPanel {
             InspectorToggle::SlowAnimations,
         ];
 
+        let select_widget_enabled = state
+            .inspector_toggles
+            .get(&InspectorToggle::SelectWidgetMode)
+            .copied()
+            .unwrap_or(false);
+        let is_running = state
+            .snapshot
+            .as_ref()
+            .is_some_and(SessionSnapshot::is_running);
+        let is_bottom_dock = self.dock_position == DockPosition::Bottom;
+        let inspector_section = v_flex()
+            .id("flutter-widget-tree")
+            .min_w_0()
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .p_2()
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .justify_between()
+                    .gap_2()
+                    .pb_1()
+                    .child(Label::new("Widget Inspector").size(LabelSize::Small))
+                    .when_some(inspector_status, |this, status| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_xs()
+                                .text_color(muted_text)
+                                .child(status),
+                        )
+                    }),
+            )
+            .when(inspector_rows.is_empty(), |this| {
+                this.child(
+                    Label::new("No widget tree yet. Start the app, then refresh the Inspector.")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .children(inspector_rows.into_iter().enumerate().map(|(index, node)| {
+                let is_selected = selected_row_key.as_ref() == Some(&node.row_key);
+                let indent = px((node.depth.min(12) as f32) * 12.0);
+                let location_label = node
+                    .creation_location
+                    .as_ref()
+                    .map(CreationLocation::location_label);
+                let tooltip_text: SharedString = match &location_label {
+                    Some(loc) => format!("Jump to {loc}").into(),
+                    None => "No source location available for this widget".into(),
+                };
+                let label_color = if is_selected || node.created_by_local_project {
+                    Color::Default
+                } else {
+                    Color::Muted
+                };
+                let display_desc = (node.description != node.name && !node.description.is_empty())
+                    .then(|| node.description.clone());
+                let click_node = node.clone();
+                h_flex()
+                    .id(("flutter-inspector-row", index))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .pl(indent + px(4.0))
+                    .pr_2()
+                    .py_0p5()
+                    .gap_2()
+                    .justify_between()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(is_selected, |this| this.bg(selected_bg))
+                    .hover(move |style| style.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_inspector_node(click_node.clone(), window, cx);
+                    }))
+                    .tooltip(Tooltip::text(tooltip_text))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_1()
+                            .child(
+                                div().min_w_0().overflow_hidden().text_ellipsis().child(
+                                    Label::new(node.name)
+                                        .size(LabelSize::Small)
+                                        .color(label_color),
+                                ),
+                            )
+                            .when_some(display_desc, |this, desc| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_xs()
+                                        .text_color(muted_text)
+                                        .child(format!("— {desc}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(140.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(muted_text)
+                            .when_some(location_label, |this, loc| this.child(loc)),
+                    )
+            }));
+        let output_section = v_flex()
+            .id("flutter-output")
+            .min_w_0()
+            .overflow_y_scroll()
+            .p_2()
+            .gap_1()
+            .when(is_bottom_dock, |this| {
+                this.flex_1()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(cx.theme().colors().border)
+            })
+            .when(!is_bottom_dock, |this| this.h(px(150.)).min_h(px(90.)))
+            .child(Label::new("Flutter Output").size(LabelSize::Small))
+            .children(state.logs.iter().cloned().map(|line| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(muted_text)
+                    .child(line)
+            }));
+        let body_section = if is_bottom_dock {
+            h_flex()
+                .min_w_0()
+                .min_h_0()
+                .flex_1()
+                .overflow_hidden()
+                .child(inspector_section)
+                .child(output_section)
+                .into_any_element()
+        } else {
+            v_flex()
+                .min_w_0()
+                .min_h_0()
+                .flex_1()
+                .overflow_hidden()
+                .child(inspector_section)
+                .child(Divider::horizontal().color(DividerColor::Border))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .p_2()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            Button::new("flutter-pub-get", "Pub Get")
+                                .label_size(LabelSize::Small)
+                                .disabled(state.command_busy)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.run_pub(PubAction::Get, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("flutter-pub-upgrade", "Upgrade")
+                                .label_size(LabelSize::Small)
+                                .disabled(state.command_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_pub(PubAction::Upgrade, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("flutter-pub-outdated", "Outdated")
+                                .label_size(LabelSize::Small)
+                                .disabled(state.command_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_pub(PubAction::Outdated, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("flutter-doctor", "Doctor")
+                                .label_size(LabelSize::Small)
+                                .disabled(state.command_busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.doctor(cx))),
+                        ),
+                )
+                .child(Divider::horizontal().color(DividerColor::Border))
+                .child(output_section)
+                .into_any_element()
+        };
+
         v_flex()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .key_context("FlutterPanel")
             .track_focus(&self.focus_handle)
             .child(
                 h_flex()
+                    .flex_wrap()
+                    .min_w_0()
+                    .overflow_hidden()
                     .gap_1()
                     .p_2()
                     .child(
@@ -1042,11 +1437,25 @@ impl Render for FlutterPanel {
             .child(Divider::horizontal().color(DividerColor::Border))
             .child(
                 v_flex()
+                    .min_w_0()
+                    .overflow_hidden()
                     .gap_1()
                     .p_2()
-                    .child(Label::new(sdk_label).size(LabelSize::Small))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(muted_text)
+                            .child(sdk_label),
+                    )
                     .child(
                         h_flex()
+                            .flex_wrap()
+                            .min_w_0()
+                            .overflow_hidden()
                             .gap_1()
                             .child(
                                 Button::new("flutter-device", format!("Device: {device_label}"))
@@ -1058,221 +1467,132 @@ impl Render for FlutterPanel {
                                     )),
                             )
                             .child(
-                                Button::new("flutter-refresh-devices", "Refresh Devices")
+                                Button::new("flutter-refresh-devices", "Refresh")
                                     .label_size(LabelSize::Small)
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.refresh_devices(cx)),
-                                    ),
+                                    )
+                                    .tooltip(Tooltip::text("Refresh connected Flutter devices")),
                             ),
                     )
                     .child(
-                        Label::new(format!("Status: {phase} · Reload: {reload_status}"))
-                            .size(LabelSize::Small),
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(muted_text)
+                            .child(format!("Status: {phase} · Reload: {reload_status}")),
                     )
                     .when_some(state.root.as_ref(), |this, root| {
                         this.child(
-                            Label::new(format!("Project: {}", root.display()))
-                                .size(LabelSize::Small),
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_xs()
+                                .text_color(muted_text)
+                                .child(format!("Project: {}", root.display())),
                         )
                     }),
             )
             .child(Divider::horizontal().color(DividerColor::Border))
             .child(
                 h_flex()
+                    .flex_wrap()
+                    .min_w_0()
+                    .overflow_hidden()
                     .gap_1()
                     .p_2()
                     .child(
-                        Button::new("flutter-inspect", "Refresh Widget Tree")
+                        Button::new("flutter-inspect", "Refresh Tree")
                             .label_size(LabelSize::Small)
-                            .disabled(
-                                !state
-                                    .snapshot
-                                    .as_ref()
-                                    .is_some_and(SessionSnapshot::is_running),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.inspect(cx))),
+                            .disabled(!is_running)
+                            .on_click(cx.listener(|this, _, _, cx| this.inspect(cx)))
+                            .tooltip(Tooltip::text("Refresh widget summary tree")),
                     )
                     .child(
-                        Button::new("flutter-devtools", "Open DevTools")
-                            .label_size(LabelSize::Small)
-                            .disabled(!can_open_devtools)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_devtools(cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .children(toggles.into_iter().map(|toggle| {
-                        let enabled = state
-                            .inspector_toggles
-                            .get(&toggle)
-                            .copied()
-                            .unwrap_or(false);
                         Button::new(
-                            format!("flutter-toggle-{:?}", toggle),
-                            format!("{}: {}", toggle.label(), if enabled { "On" } else { "Off" }),
+                            "flutter-select-widget-mode",
+                            if select_widget_enabled {
+                                "Select Widget: On"
+                            } else {
+                                "Select Widget"
+                            },
                         )
                         .label_size(LabelSize::Small)
-                        .disabled(
-                            !state
-                                .snapshot
-                                .as_ref()
-                                .is_some_and(SessionSnapshot::is_running),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_inspector_extension(toggle, cx)
+                        .disabled(!is_running)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_inspector_extension(InspectorToggle::SelectWidgetMode, cx)
                         }))
-                    })),
-            )
-            .child(Divider::horizontal().color(DividerColor::Border))
-            .child(
-                v_flex()
-                    .id("flutter-widget-tree")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .pb_1()
-                            .child(Label::new("Widget Inspector").size(LabelSize::Small))
-                            .when_some(inspector_status, |this, status| {
-                                this.child(
-                                    Label::new(status)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                            }),
+                        .tooltip(Tooltip::text(
+                            "Tap a widget in the running app to highlight and jump to its source",
+                        )),
                     )
-                    .when(inspector_rows.is_empty(), |this| {
-                        this.child(
-                            Label::new(
-                                "No widget tree yet. Start the app, then refresh the Inspector.",
-                            )
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
+                    .child(
+                        Button::new("flutter-devtools", "DevTools")
+                            .label_size(LabelSize::Small)
+                            .disabled(!can_open_devtools)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_devtools(cx)))
+                            .tooltip(Tooltip::text("Open Flutter DevTools in browser")),
+                    )
+                    .child(
+                        Button::new(
+                            "flutter-toggle-debug-drawer",
+                            if state.show_debug_toggles {
+                                "Toggles ▾"
+                            } else {
+                                "Toggles ▸"
+                            },
                         )
-                    })
-                    .children(inspector_rows.into_iter().enumerate().map(|(index, node)| {
-                        let is_selected = selected_row_key.as_ref() == Some(&node.row_key);
-                        let indent = px((node.depth as f32) * 12.0);
-                        let location_label = node
-                            .creation_location
-                            .as_ref()
-                            .map(CreationLocation::location_label);
-                        let tooltip_text: SharedString = match &location_label {
-                            Some(loc) => format!("Jump to {loc}").into(),
-                            None => "No source location available for this widget".into(),
-                        };
-                        let label_color = if is_selected {
-                            Color::Default
-                        } else if node.created_by_local_project {
-                            Color::Default
-                        } else {
-                            Color::Muted
-                        };
-                        let display_desc = (node.description != node.name
-                            && !node.description.is_empty())
-                        .then(|| node.description.clone());
-                        let click_node = node.clone();
-                        h_flex()
-                            .id(("flutter-inspector-row", index))
-                            .w_full()
-                            .pl(indent + px(4.0))
-                            .pr_2()
-                            .py_0p5()
-                            .gap_2()
-                            .justify_between()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .when(is_selected, |this| this.bg(selected_bg))
-                            .hover(move |style| style.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_inspector_node(click_node.clone(), window, cx);
-                            }))
-                            .tooltip(Tooltip::text(tooltip_text))
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        Label::new(node.name)
-                                            .size(LabelSize::Small)
-                                            .color(label_color),
-                                    )
-                                    .when_some(display_desc, |this, desc| {
-                                        this.child(
-                                            Label::new(format!("— {desc}"))
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(muted_text)
-                                    .when_some(location_label, |this, loc| this.child(loc)),
-                            )
-                    })),
+                        .label_size(LabelSize::Small)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.toggle_debug_toggles_section(cx)),
+                        )
+                        .tooltip(Tooltip::text("Show or hide Flutter debug overlay toggles")),
+                    ),
             )
+            .when(state.show_debug_toggles, |this| {
+                this.child(
+                    h_flex()
+                        .flex_wrap()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap_1()
+                        .px_2()
+                        .pb_2()
+                        .children(toggles.into_iter().map(|toggle| {
+                            let enabled = state
+                                .inspector_toggles
+                                .get(&toggle)
+                                .copied()
+                                .unwrap_or(false);
+                            Button::new(
+                                format!("flutter-toggle-{:?}", toggle),
+                                format!(
+                                    "{}: {}",
+                                    toggle.label(),
+                                    if enabled { "On" } else { "Off" }
+                                ),
+                            )
+                            .label_size(LabelSize::Small)
+                            .disabled(!is_running)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.toggle_inspector_extension(toggle, cx),
+                            ))
+                        })),
+                )
+            })
             .child(Divider::horizontal().color(DividerColor::Border))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .p_2()
-                    .child(
-                        Button::new("flutter-pub-get", "Pub Get")
-                            .label_size(LabelSize::Small)
-                            .disabled(state.command_busy)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.run_pub(PubAction::Get, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("flutter-pub-upgrade", "Upgrade")
-                            .label_size(LabelSize::Small)
-                            .disabled(state.command_busy)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.run_pub(PubAction::Upgrade, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("flutter-pub-outdated", "Outdated")
-                            .label_size(LabelSize::Small)
-                            .disabled(state.command_busy)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.run_pub(PubAction::Outdated, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("flutter-doctor", "Doctor")
-                            .label_size(LabelSize::Small)
-                            .disabled(state.command_busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.doctor(cx))),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("flutter-output")
-                    .h(px(150.))
-                    .min_h(px(100.))
-                    .overflow_y_scroll()
-                    .p_2()
-                    .gap_1()
-                    .child(Label::new("Flutter Output").size(LabelSize::Small))
-                    .children(
-                        state
-                            .logs
-                            .iter()
-                            .cloned()
-                            .map(|line| Label::new(line).size(LabelSize::Small)),
-                    ),
-            )
+            .child(body_section)
+    }
+}
+
+pub fn notify_file_saved(workspace: &Workspace, path: PathBuf, cx: &mut App) {
+    if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
+        panel.update(cx, |panel, cx| panel.saved_file(path, cx));
     }
 }
 
@@ -1347,9 +1667,7 @@ pub fn register_workspace(
     });
     workspace.add_panel(panel.clone(), window, cx);
 
-    let workspace_entity = cx.entity();
     panel.update(cx, |panel, panel_cx| {
-        panel.attach_workspace_events(&workspace_entity, window, panel_cx);
         panel.install_poll_task(window, status.downgrade(), panel_cx);
     });
 }

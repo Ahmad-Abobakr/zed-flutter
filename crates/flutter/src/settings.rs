@@ -1,9 +1,12 @@
 //! Flutter settings.
 //!
-//! Preferences live under an isolated top-level `flutter` key in Zed's
-//! `settings.json` (both user and project-local `.zed/settings.json`). Nothing
-//! is added to Zed's global `SettingsContent` schema, which keeps upstream
-//! settings migrations conflict-free.
+//! Preferences live under the top-level `flutter` key in Zed's `settings.json`
+//! (both user and project-local `.zed/settings.json`).
+//!
+//! This fork intentionally mirrors these settings in
+//! `crates/settings_content/src/settings_content.rs` so Zed's schema, settings
+//! UI, and dock-position persistence understand them. Keep the two definitions
+//! (field names, enum variants, and defaults) in sync when adding settings.
 
 use std::path::{Path, PathBuf};
 
@@ -68,6 +71,15 @@ pub enum DevToolsLaunchMode {
     Docked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FlutterDockPosition {
+    #[default]
+    Left,
+    Right,
+    Bottom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct FlutterSettings {
@@ -92,6 +104,8 @@ pub struct FlutterSettings {
     pub launch_configuration: Option<String>,
     /// Extra arguments appended to every `flutter run`.
     pub run_args: Vec<String>,
+    /// Preferred dock position for the Flutter panel.
+    pub dock: FlutterDockPosition,
 }
 
 impl Default for FlutterSettings {
@@ -109,6 +123,7 @@ impl Default for FlutterSettings {
             start_paused: false,
             launch_configuration: None,
             run_args: Vec::new(),
+            dock: FlutterDockPosition::Left,
         }
     }
 }
@@ -117,7 +132,9 @@ impl FlutterSettings {
     /// Build settings from already-parsed `settings.json` values.
     ///
     /// Later layers override earlier ones. Only the `flutter` key is read.
-    pub fn from_values<'a>(layers: impl IntoIterator<Item = &'a Value>) -> Result<Self, SettingsError> {
+    pub fn from_values<'a>(
+        layers: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<Self, SettingsError> {
         let mut merged = Value::Object(serde_json::Map::new());
         for layer in layers {
             let Some(flutter) = layer.get("flutter") else {
@@ -218,7 +235,10 @@ fn merge_objects(target: &mut Value, source: &serde_json::Map<String, Value>) {
     }
 }
 
-fn merge_nested(target: &mut serde_json::Map<String, Value>, source: &serde_json::Map<String, Value>) {
+fn merge_nested(
+    target: &mut serde_json::Map<String, Value>,
+    source: &serde_json::Map<String, Value>,
+) {
     for (key, value) in source {
         match (target.get_mut(key), value) {
             (Some(Value::Object(existing)), Value::Object(incoming)) => {
@@ -242,13 +262,15 @@ fn read_settings_value(path: &Path) -> Result<Option<Value>, SettingsError> {
     if contents.trim().is_empty() {
         return Ok(None);
     }
-    let value: Value = serde_json::from_str(&strip_jsonc(&contents)).map_err(|source| {
-        SettingsError::Json {
+    let value: Value =
+        serde_json::from_str(&strip_jsonc(&contents)).map_err(|source| SettingsError::Json {
             path: path.to_owned(),
             source,
-        }
-    })?;
-    if value.get("flutter").is_some() && !value["flutter"].is_object() && !value["flutter"].is_null() {
+        })?;
+    if value.get("flutter").is_some()
+        && !value["flutter"].is_object()
+        && !value["flutter"].is_null()
+    {
         return Err(SettingsError::NotAnObject {
             path: path.to_owned(),
         });
@@ -261,13 +283,20 @@ pub fn default_global_settings_path() -> Option<PathBuf> {
     global_settings_path_for(&env)
 }
 
-pub fn global_settings_path_for(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
+pub fn global_settings_path_for(
+    env: &std::collections::HashMap<String, String>,
+) -> Option<PathBuf> {
     if let Some(config) = env.get("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(config).join("zed").join("settings.json"));
     }
     env.get("HOME")
         .or_else(|| env.get("USERPROFILE"))
-        .map(|home| PathBuf::from(home).join(".config").join("zed").join("settings.json"))
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("zed")
+                .join("settings.json")
+        })
 }
 
 #[cfg(test)]
@@ -282,7 +311,10 @@ mod tests {
         assert!(!settings.auto_open_inspector);
         assert!(settings.device_polling);
         assert!(settings.show_closing_labels);
-        assert_eq!(settings.devtools_launch_mode, DevToolsLaunchMode::ExternalBrowser);
+        assert_eq!(
+            settings.devtools_launch_mode,
+            DevToolsLaunchMode::ExternalBrowser
+        );
     }
 
     #[test]
@@ -303,7 +335,10 @@ mod tests {
             }
         });
         let settings = FlutterSettings::from_values([&global, &local]).unwrap();
-        assert_eq!(settings.sdk_path.as_deref(), Some(Path::new("/opt/flutter")));
+        assert_eq!(
+            settings.sdk_path.as_deref(),
+            Some(Path::new("/opt/flutter"))
+        );
         assert_eq!(settings.hot_reload_on_save, HotReloadOnSave::Restart);
         assert_eq!(settings.devtools_launch_mode, DevToolsLaunchMode::Docked);
         assert!(!settings.show_closing_labels);
@@ -345,7 +380,10 @@ mod tests {
     fn env_overrides_apply() {
         let env = std::collections::HashMap::from([
             ("ZED_FLUTTER_SDK_PATH".to_string(), "/sdk".to_string()),
-            ("ZED_FLUTTER_HOT_RELOAD_ON_SAVE".to_string(), "reload".to_string()),
+            (
+                "ZED_FLUTTER_HOT_RELOAD_ON_SAVE".to_string(),
+                "reload".to_string(),
+            ),
         ]);
         let settings = FlutterSettings::default().with_env_overrides(&env);
         assert_eq!(settings.sdk_path.as_deref(), Some(Path::new("/sdk")));

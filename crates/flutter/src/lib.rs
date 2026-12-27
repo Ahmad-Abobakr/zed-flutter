@@ -26,4 +26,7 @@ pub mod sdk;
 pub mod ui;
 
 #[cfg(feature = "ui")]
-pub use ui::{SourceOpener, init, register_workspace, set_source_opener};
+pub use ui::{
+    DockPositionSetter, SourceOpener, init, notify_file_saved, register_workspace,
+    set_dock_position_setter, set_source_opener,
+};

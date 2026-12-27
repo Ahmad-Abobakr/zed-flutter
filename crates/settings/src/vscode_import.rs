@@ -197,6 +197,7 @@ impl VsCodeSettings {
             credentials_url: None,
             debugger: None,
             diagnostics: None,
+            flutter: None,
             editor: self.editor_settings_content(),
             experimental: Default::default(),
             extension: ExtensionSettingsContent::default(),
