@@ -1,39 +1,30 @@
-name: Flutter Upstream Compatibility
+name: Flutter Fork Checks
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "17 4 * * 1"
   push:
     branches: [flutter-support]
+  pull_request:
+    branches: [flutter-support]
+
+permissions:
+  contents: read
 
 jobs:
-  stable-tag-check:
-    runs-on: ubuntu-latest
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Determine latest stable tag
-        id: tag
-        shell: bash
-        run: |
-          git remote add upstream https://github.com/zed-industries/zed.git
-          git fetch upstream --prune --tags
-          tag=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
-          test -n "$tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Install Linux dependencies
+        run: ./script/linux
 
-      - name: Recreate fork branch at stable tag
-        shell: bash
-        run: |
-          git switch --detach "${{ steps.tag.outputs.tag }}"
-          git switch -c upstream-check
-          git diff --binary "${{ steps.tag.outputs.tag }}"...HEAD >/dev/null 2>&1 || true
-
-      - name: Check Flutter core tests
-        run: cargo test -p flutter
+      - name: Run Flutter core tests
+        run: cargo test --locked -p flutter
 
       - name: Check Flutter GPUI integration
-        run: cargo check -p flutter --features ui
+        run: cargo check --locked -p flutter --features ui
+
+      - name: Check integrated Zed with Flutter support
+        run: cargo check --locked -p zed --features flutter_support

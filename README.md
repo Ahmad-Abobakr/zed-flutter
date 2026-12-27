@@ -47,13 +47,28 @@ If you’d like to financially support the project, you can do so via GitHub Spo
 Sponsorships go directly to Zed Industries and are used as general company revenue.
 There are no perks or entitlements associated with sponsorship.
 
-## Native Flutter fork
+## Native Flutter fork (experimental, community effort)
 
-This fork keeps Flutter tooling in `crates/flutter` and gates it with the Cargo feature `flutter_support`.
+This is an **unofficial fork** adding native Flutter tooling to Zed v1.33.0, gated behind the Cargo feature `flutter_support`. It is an experimental alpha and is not affiliated with or endorsed by Zed Industries.
 
-- Build: `cargo check -p zed --features flutter_support`
-- Core tests: `cargo test -p flutter`
-- UI integration: `cargo check -p flutter --features ui`
-- Sync against a stable Zed release: `./scripts/sync-upstream.sh v1.33.0`
+The Flutter panel is in the **left dock by default** and can be moved to the **left, right, or bottom** dock. It includes Run/Stop, Hot Reload/Restart, debounced reload-on-save (manual saves and autosave), device discovery/selection, Pub Get/Upgrade/Outdated, Doctor, a widget tree with click-to-source highlighting, and a VS Code-style **Select Widget** mode that follows the widget selected in the running app and jumps to its Dart source in Zed.
 
-Flutter settings are isolated under the top-level `flutter` key in Zed settings. The core crate does not modify Zed’s global settings schema.
+See **[FLUTTER.md](./FLUTTER.md)** for:
+
+- full feature list and current limitations,
+- build and local installation instructions,
+- settings reference (the fork intentionally extends Zed's settings schema with the top-level `flutter` block),
+- architecture and extension points,
+- roadmap, good first issues, and contributing guide.
+
+Quick start:
+
+```bash
+cargo check -p flutter --features ui
+cargo test -p flutter
+cargo check -p zed --features flutter_support
+```
+
+Sync against a stable Zed release: `./scripts/sync-upstream.sh v1.33.0`.
+
+**Contributions are welcome.** Known gaps include Dart/Flutter refactoring and interactive LSP features, Flutter icon rendering/polish, widget properties, embedded DevTools, and debugger support.
