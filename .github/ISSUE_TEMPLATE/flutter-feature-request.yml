@@ -1,0 +1,53 @@
+name: Flutter fork feature request
+description: Suggest a new feature or improvement for the native Flutter tooling fork
+title: "[Flutter] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This fork is a community effort. Check `FLUTTER.md` first to see whether the feature is already listed as partial/missing or on the roadmap.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dart/Flutter LSP and refactoring
+        - Debugger / breakpoints
+        - Widget inspector / properties
+        - Hot reload / run session
+        - Docking / UI / icons
+        - Pub / project tooling
+        - DevTools
+        - Settings / keybindings
+        - Tests / CI / packaging
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what is missing or awkward today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you would like to see. Screenshots or examples from other editors are welcome.
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to contribute this?
+      options:
+        - "Yes, I can open a PR"
+        - "I can help test"
+        - "I can help with design/docs"
+        - "No, just suggesting"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context

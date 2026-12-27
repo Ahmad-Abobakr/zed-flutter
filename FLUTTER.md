@@ -156,7 +156,7 @@ Contributions are especially welcome for:
 7. **Tests and CI** — integration tests for save-triggered reload dedup/autosave, dock persistence, click-to-source, select-widget polling, and settings schema/runtime parity.
 8. **Packaging** — reproducible Linux packages/install script, checksums, macOS/Windows builds and testing.
 
-If you want to pick something up, open an issue describing the scope or start a draft PR. Small, focused PRs with a clear test or manual verification checklist are easiest to review.
+If you want to pick something up, use the **Flutter fork bug report** or **Flutter fork feature request** issue templates to describe the scope, or start a draft PR. Small, focused PRs with a clear test or manual verification checklist are easiest to review.
 
 ---
 
