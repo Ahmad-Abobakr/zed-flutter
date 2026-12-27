@@ -955,9 +955,14 @@ impl LanguageServer {
                         code_action_literal_support: Some(CodeActionLiteralSupport {
                             code_action_kind: CodeActionKindLiteralSupport {
                                 value_set: vec![
-                                    CodeActionKind::REFACTOR.as_str().into(),
                                     CodeActionKind::QUICKFIX.as_str().into(),
+                                    CodeActionKind::REFACTOR.as_str().into(),
+                                    CodeActionKind::REFACTOR_EXTRACT.as_str().into(),
+                                    CodeActionKind::REFACTOR_INLINE.as_str().into(),
+                                    CodeActionKind::REFACTOR_REWRITE.as_str().into(),
                                     CodeActionKind::SOURCE.as_str().into(),
+                                    CodeActionKind::SOURCE_ORGANIZE_IMPORTS.as_str().into(),
+                                    CodeActionKind::SOURCE_FIX_ALL.as_str().into(),
                                 ],
                             },
                         }),

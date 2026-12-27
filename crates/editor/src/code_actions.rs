@@ -109,8 +109,17 @@ impl Editor {
             let code_actions = if let Some(CodeActionSource::RunMenu(_)) = &deployed_from {
                 None
             } else {
-                editor.update(cx, |editor, _cx| match &editor.code_actions_for_selection {
-                    CodeActionsForSelection::None => None,
+                editor.update_in(cx, |editor, window, cx| match &editor.code_actions_for_selection {
+                    CodeActionsForSelection::None => {
+                        editor.refresh_code_actions_for_selection(window, cx);
+                        match &editor.code_actions_for_selection {
+                            CodeActionsForSelection::Fetching(task) => Some(task.clone()),
+                            CodeActionsForSelection::Ready(action_fetch_ready) => {
+                                Some(Task::ready(Some(action_fetch_ready.clone())).shared())
+                            }
+                            CodeActionsForSelection::None => None,
+                        }
+                    }
                     CodeActionsForSelection::Fetching(task) => Some(task.clone()),
                     CodeActionsForSelection::Ready(action_fetch_ready) => {
                         Some(Task::ready(Some(action_fetch_ready.clone())).shared())

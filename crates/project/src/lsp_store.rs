@@ -8896,11 +8896,16 @@ impl LspStore {
         let documentation = if response.documentation.is_empty() {
             CompletionDocumentation::Undocumented
         } else if response.documentation_is_markdown {
-            CompletionDocumentation::MultiLineMarkdown(response.documentation.into())
-        } else if response.documentation.lines().count() <= 1 {
-            CompletionDocumentation::SingleLine(response.documentation.into())
+            CompletionDocumentation::MultiLineMarkdown(
+                strip_material_icon_html(&response.documentation, true).into(),
+            )
         } else {
-            CompletionDocumentation::MultiLinePlainText(response.documentation.into())
+            let cleaned = strip_material_icon_html(&response.documentation, false);
+            if cleaned.lines().count() <= 1 {
+                CompletionDocumentation::SingleLine(cleaned.into())
+            } else {
+                CompletionDocumentation::MultiLinePlainText(cleaned.into())
+            }
         };
 
         let mut completions = completions.borrow_mut();
@@ -12778,11 +12783,11 @@ impl LspStore {
         let mut documentation_is_markdown = false;
         let lsp_completion = serde_json::to_string(&completion)?.into_bytes();
         let documentation = match completion.documentation {
-            Some(lsp::Documentation::String(text)) => text,
+            Some(lsp::Documentation::String(text)) => strip_material_icon_html(&text, false),
 
             Some(lsp::Documentation::MarkupContent(lsp::MarkupContent { kind, value })) => {
                 documentation_is_markdown = kind == lsp::MarkupKind::Markdown;
-                value
+                strip_material_icon_html(&value, documentation_is_markdown)
             }
 
             _ => String::new(),
@@ -17312,10 +17317,39 @@ impl CompletionDocumentation {
     }
 }
 
+pub(crate) fn strip_material_icon_html(text: &str, is_markdown: bool) -> String {
+    if !text.contains("material-icons") {
+        return text.to_string();
+    }
+    static MATERIAL_ICON_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?is)<i\s+[^>]*class\s*=\s*["'][^"']*material-icons[^"']*["'][^>]*>(.*?)</i>"#,
+        )
+        .expect("valid material icon regex")
+    });
+    let replaced = MATERIAL_ICON_TAG.replace_all(text, |captures: &regex::Captures<'_>| {
+        let icon_name = captures.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if icon_name.is_empty() {
+            String::new()
+        } else if is_markdown {
+            format!("`{icon_name}`")
+        } else {
+            icon_name.to_string()
+        }
+    });
+    replaced
+        .replace("&#x2014;", "—")
+        .replace("&#8212;", "—")
+        .replace("&mdash;", "—")
+        .replace("&#x2013;", "–")
+        .replace("&ndash;", "–")
+}
+
 impl From<lsp::Documentation> for CompletionDocumentation {
     fn from(docs: lsp::Documentation) -> Self {
         match docs {
             lsp::Documentation::String(text) => {
+                let text = strip_material_icon_html(&text, false);
                 if text.lines().count() <= 1 {
                     CompletionDocumentation::SingleLine(text.trim().to_string().into())
                 } else {
@@ -17325,6 +17359,7 @@ impl From<lsp::Documentation> for CompletionDocumentation {
 
             lsp::Documentation::MarkupContent(lsp::MarkupContent { kind, value }) => match kind {
                 lsp::MarkupKind::PlainText => {
+                    let value = strip_material_icon_html(&value, false);
                     if value.lines().count() <= 1 {
                         CompletionDocumentation::SingleLine(value.into())
                     } else {
@@ -17333,10 +17368,38 @@ impl From<lsp::Documentation> for CompletionDocumentation {
                 }
 
                 lsp::MarkupKind::Markdown => {
+                    let value = strip_material_icon_html(&value, true);
                     CompletionDocumentation::MultiLineMarkdown(value.into())
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod material_icon_doc_tests {
+    use super::strip_material_icon_html;
+
+    #[test]
+    fn strips_material_icon_html_from_completion_docs() {
+        let raw = r#"<i class="material-icons md-36">sports_gymnastics</i> — material icon named "sports gymnastics"."#;
+        assert_eq!(
+            strip_material_icon_html(raw, true),
+            "`sports_gymnastics` — material icon named \"sports gymnastics\"."
+        );
+        assert_eq!(
+            strip_material_icon_html(raw, false),
+            "sports_gymnastics — material icon named \"sports gymnastics\"."
+        );
+
+        let entity = r#"<i class="material-icons-outlined md-24">home</i> &#x2014; material icon named "home" (outlined)."#;
+        assert_eq!(
+            strip_material_icon_html(entity, true),
+            "`home` — material icon named \"home\" (outlined)."
+        );
+
+        let plain = "Creates a widget with the given child.";
+        assert_eq!(strip_material_icon_html(plain, true), plain);
     }
 }
 

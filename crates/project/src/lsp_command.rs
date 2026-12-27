@@ -3750,7 +3750,7 @@ impl LspCommand for GetCodeActions {
             context: lsp::CodeActionContext {
                 diagnostics: relevant_diagnostics,
                 only: self.kinds.clone(),
-                ..lsp::CodeActionContext::default()
+                trigger_kind: Some(lsp::CodeActionTriggerKind::INVOKED),
             },
         })
     }
@@ -3786,7 +3786,9 @@ impl LspCommand for GetCodeActions {
             .filter_map(|entry| {
                 let (lsp_action, resolved) = match entry {
                     lsp::CodeActionOrCommand::CodeAction(lsp_action) => {
-                        if let Some(command) = lsp_action.command.as_ref()
+                        if lsp_action.edit.is_none()
+                            && lsp_action.data.is_none()
+                            && let Some(command) = lsp_action.command.as_ref()
                             && !available_commands.contains(&command.command)
                         {
                             return None;
