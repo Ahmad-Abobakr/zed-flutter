@@ -1,83 +1,82 @@
-# Contributing to Zed
+# Contributing to the Flutter fork of Zed
 
-Thank you for helping us make Zed better!
+Thanks for helping improve native Flutter tooling in Zed! This is an unofficial, experimental community fork, and contributions of all sizes are welcome: code, tests, docs, design feedback, bug reports, and testing on different platforms.
 
-## Before you start
+Before participating, note that this project is not affiliated with Zed Industries or the Flutter team. Upstream Zed's original contribution guide is preserved in [`UPSTREAM_CONTRIBUTING.md`](./UPSTREAM_CONTRIBUTING.md) for anyone preparing a change to submit upstream.
 
-- **Keep no more than three PRs open at a time.**
-  This limit helps us keep up with reviews and ensures all contributors get a fair share of our reviewing capacity.
-  Start with one and see it through; we're lucky to get a lot of contributions, and the pattern we've seen is that landing your first PR dramatically improves the odds for every PR after it.
-  A stack of open PRs on the other hand tends to go stale as `main` changes.
-- **Discuss features with us before you start writing code for them**.
-  If there isn't a GitHub issue with staff confirmation that we want it, start a [GitHub discussion](https://github.com/zed-industries/zed/discussions), not a PR or a new issue.
-  This especially applies to changes to the Zed Extension API.
-  - Before proposing a larger feature, read the [Zed Feature Process](./docs/src/development/feature-process.md) for the context, integration points, and design decisions to cover.
+## Ways to help
 
-All activity in Zed forums is subject to our [Code of Conduct](https://zed.dev/code-of-conduct).
+- Try a build and report reproducible bugs with the **Flutter fork bug report** issue template.
+- Pick a roadmap item from [`FLUTTER.md`](./FLUTTER.md#roadmap--good-first-issues) or comment on an existing issue to claim it.
+- Improve documentation, build instructions, screenshots/GIFs, and packaging.
+- Add tests for core Flutter logic or manual verification checklists for UI flows.
+- Review other contributors' PRs, especially UI, Dart LSP, and Flutter daemon behavior.
+- Test on Windows/macOS or help build release packages and CI artifacts.
 
-### Things we will (probably) not merge
+If you are unsure where to start, open an issue (or comment on an existing one) describing what you'd like to work on. Small, focused first PRs are easiest to review.
 
-There are few hard-and-fast rules, but we typically don't merge:
+## Development setup
 
-- **Changes that can be provided by an extension**, such as new languages or themes. See the [extension development docs](https://zed.dev/docs/extensions/developing-extensions).
-- **Extension API changes without prior discussion** involving Zed staff.
-- **New file icons.** Our default icons are hand-designed to fit together; please don't submit off-the-shelf SVGs.
-- **Features whose complexity outweighs their benefit**, in our judgement, for the number of people who would use them.
-- **Giant refactorings.**
-- **Non-trivial changes without tests.**
-- **Style-only code changes that don't alter app logic.** Reducing allocations, removing `.unwrap()`s, and fixing typos are welcome; making code "more readable" alone may not be.
-- **LLM-generated work the author doesn't understand.**
+See [README.md](./README.md#quick-start-build-from-source-linux) and [FLUTTER.md](./FLUTTER.md#building-and-installing-locally). On Linux:
 
-### We love PRs that...
+```bash
+./script/linux
+cargo test -p flutter
+cargo check -p flutter --features ui
+cargo check -p zed --features flutter_support
+```
 
-- **Fix or extend the docs**: browse [docs issues](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20type%3ADocs).
-- **Close issues curated for the community:** [good first issues](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22.contrib%2Fgood%20first%20issue%22), [good non-first issues](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22.contrib%2Fgood%20non-first%20issue%22).
-- **Fix bugs**: start with [triaged bugs with confirmed reproduction steps](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20type%3ABug%20label%3Astate%3Areproducible), or browse [area labels](https://github.com/zed-industries/zed/labels?q=area%3A*) for parts of Zed you care about.
-  Select a label, then add `type:Bug` to the search.
-- **Make existing features work for more people** through small enhancements, such as support for more platforms or modes.
-- **Add small features**, like keybindings or actions you miss from other editors.
-- **Join a Community Program** like [Let's Git Together](https://github.com/zed-industries/zed/issues/41541) or [The Guild](https://zed.dev/community/guild).
-- **Build features we've explicitly invited contributions for**, listed on the [community feature board](https://github.com/orgs/zed-industries/projects/78/views/4).
+To run the editor with Flutter support:
 
-## AI Policy
+```bash
+cargo run --release -p zed --features flutter_support
+```
 
-We welcome the use of LLMs for coding, but we hold a high bar for all contributions, and **we expect a human in the loop who genuinely understands the work an LLM produces** on their behalf.
+Flutter support is **not** enabled in a plain build; `--features flutter_support` is required.
 
-For that reason, we **don't accept contributions from autonomous agents**. Pull requests that appear to violate this may be closed without notice.
+## Guidelines
 
-**Don't rely on LLMs to write the whole thing for you when communicating with the maintainers** (meaning replies to comments, PR descriptions, and alike). The readers are humans, and we'd like to hear from you, not from a model (we have models at home).
+1. **Branch from `flutter-support`** (the default branch) and keep unrelated changes separate.
+2. **Keep Flutter logic in `crates/flutter`.** Keep hooks in existing Zed crates minimal, documented, and behind `flutter_support` when they are fork-specific.
+3. **Update both settings definitions** if you add or rename a setting:
+   - `crates/flutter/src/settings.rs` (runtime parsing/validation)
+   - `crates/settings_content/src/settings_content.rs` (schema, UI, persistence)
+4. **Prefer focused PRs.** Do not mix unrelated formatting, refactors, or new features into one PR.
+5. **Add tests where practical.** Core modules in `crates/flutter` should be unit-testable without GPUI. For UI/inspector/session changes, include steps and expected results for manual testing.
+6. **Include platform details.** Note Linux distribution/display server (X11/Wayland), Flutter version, and whether you built with `flutter_support`.
+7. **UI changes**: include before/after screenshots or a short GIF when possible.
+8. **General LSP/editor changes** outside `crates/flutter` affect all languages. Call them out explicitly in the PR description and keep them in separate commits/PRs if possible.
+9. **Don't commit** `target/`, local logs, IDE files, secrets, or machine-specific paths.
+10. **Explain your changes.** You should understand and be able to discuss the code you submit. If you use LLM assistance, review it carefully and disclose it in the PR description.
 
-If you're a non-native English speaker using an LLM to thoroughly edit or translate your messages to the maintainers, we'd encourage you to **put the machine translation in a quote block and include the original text in your native language after it**.
+## Reporting bugs
 
-If you think it's helpful/necessary to **share context from a chat with an LLM**, please put the **relevant part of it** in a quote block (e.g., using `>`), **disclose it as AI-generated**, and add your own commentary explaining **why it's relevant and what you take from it**.
+Use the **Flutter fork bug report** template. Include:
 
-This policy was adapted from [ripgrep's AI policy](https://github.com/BurntSushi/ripgrep/blob/f0cec341ab95c25c691ad3d5754d4bd9eedde21f/AI_POLICY.md).
+- fork commit (`git rev-parse --short HEAD`),
+- OS, desktop session, display server,
+- Flutter/Dart version (`flutter --version`),
+- Flutter feature/area affected,
+- exact reproduction steps, expected vs. actual behavior,
+- panel/terminal output or crash messages (remove secrets and private code).
 
-## Sending changes
+## Pull requests
 
-**Build and run Zed locally, then manually test your changes before opening a PR.** Follow the guide for [macOS](./docs/src/development/macos.md), [Linux](./docs/src/development/linux.md), [Windows](./docs/src/development/windows.md), or [FreeBSD](./docs/src/development/freebsd.md).
+Use the PR template and keep the description clear:
 
-When preparing your PR:
+- what changed and why,
+- how you verified it (commands/tests/manual steps),
+- screenshots/GIF for UI changes,
+- known limitations or follow-up work.
 
-- **Review your own work**, including any AI-assisted code. Follow the [pull request template](./.github/pull_request_template.md?plain=1) for testing details and the self-review checklist.
-- **For visual changes, attach screenshots or a video** and work through the [UI/UX checklist](./docs/src/development/ui-checklist.md). For non-visual improvements and changes, include benchmarks or other artifacts produced when testing.
-- **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
-- **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.
+By contributing, you agree that your contributions are provided under the repository's existing licenses (primarily GPL-3.0-or-later, with Apache-2.0 components where marked). No CLA is required for contributing to this fork. If you later submit a change upstream to Zed, upstream's own CLA and policies apply — see [`UPSTREAM_CONTRIBUTING.md`](./UPSTREAM_CONTRIBUTING.md).
 
-**Opening a PR does not guarantee a merge.** We may decline a change that doesn't fit Zed's direction or quality standards, even after you've put work into it. Confirming interest early and following this guide give your PR the best chance.
+## Upstream changes
 
-**Pinging maintainers by username or emailing them does not raise your PR's priority**; it takes time away from review.
+To rebase this fork onto a stable Zed tag:
 
-## Resources
+```bash
+./scripts/sync-upstream.sh v1.33.0
+```
 
-### UI/UX checklist
-
-For UI changes, use the [UI/UX checklist](./docs/src/development/ui-checklist.md) in the development docs.
-
-### Bird's-eye view of Zed
-
-For a tour of the main crates, see the [codebase overview](https://zed.dev/docs/development#birds-eye-view-of-zed) in the development docs.
-
-### Packaging Zed
-
-Check our [notes for packaging Zed](https://zed.dev/docs/development/linux#notes-for-packaging-zed).
+`upstream` points at `zed-industries/zed`; `origin` points at this fork. Rebase carefully and re-run the Flutter checks after syncing.

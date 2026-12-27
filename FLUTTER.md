@@ -2,7 +2,9 @@
 
 This repository is an **unofficial, experimental community fork** of [Zed](https://zed.dev) v1.33.0 that adds native Flutter tooling under the Cargo feature `flutter_support`. It is not affiliated with or endorsed by Zed Industries.
 
-**Status:** early alpha, Linux-focused, community-maintained. The maintainer has tested the core suite and a release build locally, but integrated UI flows do not yet have automated coverage. Expect rough edges, and please file reproducible issues or open PRs.
+**Status:** early alpha, Linux-tested, source-only, community-maintained. There are no prebuilt binaries or packages yet. The maintainer has tested the core suite and a release build locally, but integrated UI flows do not yet have automated coverage. Windows and macOS builds are unverified. Expect rough edges, and please file reproducible issues or open PRs.
+
+**Start here:** [README.md](./README.md) for the project overview and quick start, and [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution guidelines, good first issues, and reporting bugs.
 
 ---
 
@@ -48,20 +50,36 @@ These exist in the core crate or settings schema but still need editor/UI integr
 
 ## Building and installing locally
 
-Build requirements follow Zed's Linux development docs; Flutter SDK is required at runtime (not build time). On memory- or disk-constrained machines, use `CARGO_BUILD_JOBS=1`.
+Requirements:
+
+- Linux (currently the only tested platform; Windows/macOS are unverified).
+- Rust toolchain pinned by `rust-toolchain.toml`.
+- Build libraries for Zed; on supported Linux distros run `./script/linux` (installs system dependencies and rustup if needed). See [Zed's Linux development docs](./docs/src/development/linux.md) for details.
+- Flutter SDK at runtime only (not required to compile Zed). Make sure `flutter` is on `PATH`, configured via `FLUTTER_ROOT`, pinned via FVM, or set `flutter.sdk_path`.
+
+A release build of Zed is large. Allow time and disk space; on memory- or disk-constrained machines, use `CARGO_BUILD_JOBS=1`.
+
+### Build and run from source
+
+Flutter support is **not enabled by default**; pass `--features flutter_support`:
 
 ```bash
 # From the repository root
-cargo build --locked --offline -p zed --features flutter_support --release
-cargo build --locked --offline -p cli --release
+./script/linux
+cargo build --release -p zed --features flutter_support
+cargo run --release -p zed --features flutter_support
 ```
 
-If dependencies are not cached, omit `--offline`.
+For a development build, `cargo run -p zed --features flutter_support` also works but is slower at runtime. If your dependencies are already cached, you can add `--locked --offline`.
 
-The Linux package layout matters: `bin/zed` is the CLI launcher and `libexec/zed-editor` is the editor.
+### Bundle and install into `~/.local` (optional, Linux)
+
+`./script/install-linux` runs `script/bundle-linux` (which now enables `flutter_support`), builds a release tarball, and installs it into `~/.local/zed.app` with a `~/.local/bin/zed` symlink and desktop entries. **This replaces an existing `~/.local/zed.app`; back it up first if needed.** Alternatively, build manually with `cargo build --release -p zed --features flutter_support` and `cargo build --release -p cli`.
+
+The Linux package layout matters: `bin/zed` is the CLI launcher and `libexec/zed-editor` is the editor (the editor is `target/release/zed`; the CLI is `target/release/cli`). If you package manually:
 
 ```bash
-# Back up the existing package first; adjust paths if installed elsewhere.
+# Example manual install into an existing ~/.local/zed.app layout; back it up first.
 cp -a ~/.local/zed.app ~/.local/zed.app.bak
 
 install -m 755 target/release/zed ~/.local/zed.app/libexec/zed-editor.new
@@ -76,6 +94,18 @@ mv ~/.local/zed.app/bin/zed.new ~/.local/zed.app/bin/zed
 ```
 
 Verify the launcher with `~/.local/bin/zed --help` (this Zed version does not support `--version`). Never copy `target/release/zed` over `bin/zed`.
+
+### Windows/macOS
+
+Windows and macOS builds are not yet verified by this fork. The upstream Windows bundle script (`script/bundle-windows.ps1`) has been updated to enable `flutter_support`, but expect to adjust runner paths/tools. Contributions for packaging and cross-platform testing are welcome.
+
+### Tests and checks
+
+```bash
+cargo test -p flutter
+cargo check -p flutter --features ui
+cargo check -p zed --features flutter_support
+```
 
 ---
 
@@ -162,8 +192,10 @@ If you want to pick something up, use the **Flutter fork bug report** or **Flutt
 
 ## Contributing
 
-1. Fork/branch from `flutter-support`; keep unrelated changes separate.
-2. Prefer putting Flutter logic in `crates/flutter` and keep upstream crates to minimal, documented hooks.
+See **[CONTRIBUTING.md](./CONTRIBUTING.md)** for the full contribution guide, reporting checklist, and development setup. Quick version:
+
+1. Branch from `flutter-support` (the default branch); keep unrelated changes separate.
+2. Prefer putting Flutter logic in `crates/flutter` and keep upstream crates to minimal, documented hooks behind `flutter_support`.
 3. If you touch settings, update **both** `crates/flutter/src/settings.rs` and `crates/settings_content/src/settings_content.rs`.
 4. Run the checks relevant to your change:
    ```bash

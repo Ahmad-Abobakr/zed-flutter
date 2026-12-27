@@ -1,74 +1,209 @@
-# Zed
+# Flutter tooling for Zed (unofficial fork)
 
-[![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
-[![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
+An **unofficial, experimental community fork** of [Zed](https://zed.dev) v1.33.0 that adds native Flutter tooling, built inside the editor under a dedicated Cargo feature.
 
-Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
+> [!IMPORTANT]
+> - **Status:** early alpha, source-only. There are no prebuilt binaries or packages yet; you must build from source.
+> - **Tested platform:** Linux. Windows and macOS builds are currently unverified.
+> - **Not affiliated with Zed Industries or the Flutter team.** This is a community experiment, not an official Zed or Flutter release.
+> - **Contributions are welcome** — see [Contributing](#contributing) and [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+
+The Flutter panel lives in Zed's dock, defaults to the **left dock**, and can be moved to the **left, right, or bottom**. It can run Flutter apps, hot reload/restart them, browse devices, run Pub/Doctor commands, display the Flutter widget tree, and jump from a selected widget to its Dart source.
+
+See **[FLUTTER.md](./FLUTTER.md)** for the detailed feature matrix, settings reference, architecture notes, and roadmap.
 
 ---
 
-### Installation
+## Features
 
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
+### What works today
 
-Other platforms are not yet available:
+- **Dockable Flutter panel** — left, right, or bottom dock; the selected position is persisted through `flutter.dock`.
+- **Flutter status bar item** showing the current SDK/device state.
+- **SDK discovery** from project FVM configuration, `flutter.sdk_path`, `FLUTTER_ROOT`, or `PATH`.
+- **Device discovery and selection** using `flutter devices --machine`, with refresh and device cycling.
+- **Run / Stop / Hot Reload / Hot Restart** driven through `flutter run --machine`.
+- **Reload on save** with debounce when `flutter.hot_reload_on_save` is `reload` or `restart`; covers manual saves and autosave.
+- **Pub actions and Doctor** — Pub Get, Upgrade, Outdated, and Doctor with output shown in the panel.
+- **Widget tree inspector** — fetches Flutter's widget summary tree and displays it as a selectable tree.
+- **Click-to-source** — selecting a widget row syncs Flutter's inspector selection and opens/highlights its Dart source location in Zed.
+- **Select Widget mode** — VS Code Flutter inspector-style selection: enable it, tap a widget in the running app, and Zed follows the selected widget's `creationLocation` and jumps to its source. Polling only runs while the mode is active.
+- **Flutter debug toggles** — debug paint, baseline paint, repaint rainbow, performance overlay, inverted oversized images, and slow animations.
+- **Open DevTools** for the running VM (currently opens DevTools in the external browser).
 
-- Web ([tracking discussion](https://github.com/zed-industries/zed/discussions/26195))
+### Partial or not wired yet
 
-### Developing Zed
+- **Dart/Flutter refactoring and interactive LSP code actions** are incomplete. This fork includes general LSP fixes for code action kinds, refresh/trigger handling, and Material icon HTML in completion docs, but much more Dart/Flutter LSP behavior is still needed.
+- **Closing labels** (`crates/flutter/src/closing_labels.rs`) are implemented and unit-tested but not wired into the Dart editor UI.
+- **Launch configurations** are parsed in `crates/flutter/src/launch.rs`, but the Run button does not yet select `flutter.launch_configuration`.
+- **Device polling settings** (`device_polling`, `device_poll_interval_ms`) exist in the schema but continuous polling is not fully wired.
+- **Docked DevTools** — `devtools_launch_mode: "docked"` is accepted, but the UI only opens external browser DevTools.
+- **Flutter icon rendering/polish** — `IconName::Flutter` exists, but icon quality and theming need review.
+- **Widget properties panel** — only the summary widget tree is shown; selected widget properties and parent chain are not displayed.
 
-- [Building Zed for macOS](./docs/src/development/macos.md)
-- [Building Zed for Linux](./docs/src/development/linux.md)
-- [Building Zed for Windows](./docs/src/development/windows.md)
+### Not implemented yet
 
-### Contributing
+- Dart debugger, breakpoints, stepping, watch, and REPL integration.
+- Embedded DevTools inside Zed.
+- Automatic `flutter pub get` when `pubspec.yaml` changes.
+- Emulator management, `flutter create`, test runner, and `flutter analyze` integration.
+- Automated integration tests for panel actions, save-triggered reload, source jumping, docking, and Select Widget mode.
+- Prebuilt Linux `.deb`/tarballs, macOS/Windows packages, code signing, and cross-platform testing.
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
+---
 
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
+## Requirements
 
-### Licensing
+- **Linux** for the currently tested build path. See [Zed's Linux build docs](./docs/src/development/linux.md) for system details.
+- **Flutter SDK** at runtime (not required to compile Zed). A recent stable Flutter 3.x SDK with Dart included is recommended.
+- Rust toolchain: `rust-toolchain.toml` pins the expected version (currently `1.100.0`). Running `./script/linux` installs rustup if needed and installs the system libraries on supported Linux distributions.
+- Enough time, RAM, and disk for a large Rust release build. On constrained machines, try `CARGO_BUILD_JOBS=1`.
 
-Zed source code is licensed primarily under GPL-3.0-or-later, with Apache-2.0 components where marked.
+---
 
-License information for third party dependencies must be correctly provided for CI to pass.
-
-We use [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) to automatically comply with open source licenses. If CI is failing, check the following:
-
-- Is it showing a `no license specified` error for a crate you've created? If so, add `publish = false` under `[package]` in your crate's Cargo.toml.
-- Is the error `failed to satisfy license requirements` for a dependency? If so, first determine what license the project has and whether this system is sufficient to comply with this license's requirements. If you're unsure, ask a lawyer. Once you've verified that this system is acceptable add the license's SPDX identifier to the `accepted` array in `script/licenses/zed-licenses.toml`.
-- Is `cargo-about` unable to find the license for a dependency? If so, add a clarification field at the end of `script/licenses/zed-licenses.toml`, as specified in the [cargo-about book](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#crate-configuration).
-
-## Sponsorship
-
-Zed is developed by **Zed Industries, Inc.**, a for-profit company.
-
-If you’d like to financially support the project, you can do so via GitHub Sponsors.
-Sponsorships go directly to Zed Industries and are used as general company revenue.
-There are no perks or entitlements associated with sponsorship.
-
-## Native Flutter fork (experimental, community effort)
-
-This is an **unofficial fork** adding native Flutter tooling to Zed v1.33.0, gated behind the Cargo feature `flutter_support`. It is an experimental alpha and is not affiliated with or endorsed by Zed Industries.
-
-The Flutter panel is in the **left dock by default** and can be moved to the **left, right, or bottom** dock. It includes Run/Stop, Hot Reload/Restart, debounced reload-on-save (manual saves and autosave), device discovery/selection, Pub Get/Upgrade/Outdated, Doctor, a widget tree with click-to-source highlighting, and a VS Code-style **Select Widget** mode that follows the widget selected in the running app and jumps to its Dart source in Zed.
-
-See **[FLUTTER.md](./FLUTTER.md)** for:
-
-- full feature list and current limitations,
-- build and local installation instructions,
-- settings reference (the fork intentionally extends Zed's settings schema with the top-level `flutter` block),
-- architecture and extension points,
-- roadmap, good first issues, and contributing guide.
-
-Quick start:
+## Quick start (build from source, Linux)
 
 ```bash
-cargo check -p flutter --features ui
+git clone https://github.com/Ahmad-Abobakr/zed-flutter.git
+cd zed-flutter
+
+# Install Linux build dependencies and rustup (if not already present).
+./script/linux
+
+# Build Zed with the Flutter tooling enabled.
+cargo build --release -p zed --features flutter_support
+
+# Launch it directly.
+cargo run --release -p zed --features flutter_support
+```
+
+> [!NOTE]
+> Flutter support is behind the `flutter_support` Cargo feature and is **not enabled by default**. A plain `cargo build`/`cargo run` produces upstream Zed without the Flutter panel.
+
+Optional local packaging/install:
+
+```bash
+# Builds a release bundle and installs into ~/.local (replaces an existing
+# ~/.local/zed.app if you have one; back it up first if needed).
+./script/install-linux
+```
+
+The bundle scripts (`script/bundle-linux` and `script/bundle-windows.ps1`) have been updated to enable `flutter_support`, but packaging has only been exercised manually on Linux. See [`FLUTTER.md`](./FLUTTER.md#building-and-installing-locally) for the manual package layout and troubleshooting notes.
+
+### Useful checks
+
+```bash
 cargo test -p flutter
+cargo check -p flutter --features ui
 cargo check -p zed --features flutter_support
 ```
 
-Sync against a stable Zed release: `./scripts/sync-upstream.sh v1.33.0`.
+---
 
-**Contributions are welcome.** Known gaps include Dart/Flutter refactoring and interactive LSP features, Flutter icon rendering/polish, widget properties, embedded DevTools, and debugger support.
+## Using the Flutter panel
+
+1. Open a Flutter project folder in Zed.
+2. Open the **Flutter** icon/chip in the dock or status bar, or search the command palette for `flutter`.
+3. Wait for the SDK/device scan; choose a device if several are available. Use **Refresh Devices** after connecting a device.
+4. Use **Run**, **Reload**, **Restart**, and **Stop**.
+5. Use **Refresh Widget Tree** and the inspector toggles while the app runs. Enable **Select Widget** and tap a widget in the running app to jump to its Dart source in Zed; clicking widget tree rows also jumps to source.
+6. Use **Pub Get**, **Upgrade**, **Outdated**, and **Doctor** from the panel.
+
+### Actions
+
+- `flutter::Run`
+- `flutter::Stop`
+- `flutter::HotReload`
+- `flutter::HotRestart`
+- `flutter::ToggleInspector`
+- `flutter::OpenDevTools`
+- `flutter::PubGet`
+- `flutter::PubUpgrade`
+- `flutter::PubOutdated`
+- `flutter::Doctor`
+
+### Settings
+
+The fork intentionally extends Zed's settings schema with a top-level `flutter` block so schema validation, settings UI, and dock persistence understand it. Runtime parsing lives in `crates/flutter/src/settings.rs`; **keep both definitions in sync** when adding or renaming settings.
+
+```jsonc
+{
+  "flutter": {
+    "sdk_path": "/home/you/flutter",       // optional; also checks FLUTTER_ROOT, FVM, PATH
+    "hot_reload_on_save": "reload",        // "manual_only" | "off" | "reload" | "restart"
+    "reload_debounce_ms": 350,
+    "auto_open_inspector": true,
+    "show_device_status_item": true,
+    "run_args": ["--dart-define=FOO=bar"],
+    "dock": "left"                         // "left" | "right" | "bottom"
+  }
+}
+```
+
+Settings marked partial above may be accepted by the schema before their UI behavior is fully implemented.
+
+---
+
+## Project layout
+
+- **`crates/flutter`** — self-contained Flutter tooling crate. Core modules are plain Rust and unit-testable without GPUI:
+  - `sdk.rs`, `project.rs`, `devices.rs` — SDK/FVM resolution, project detection, device parsing/selection
+  - `protocol.rs`, `process.rs`, `session.rs`, `logs.rs` — daemon protocol, process handling, session state machine, logs
+  - `reload.rs` — save-to-reload debounce logic
+  - `inspector.rs`, `devtools.rs`, `closing_labels.rs`, `launch.rs` — inspector parsing/selection, DevTools URLs, closing labels, launch configs
+  - `pub_actions.rs`, `diagnostics.rs` — Pub commands and Doctor parsing
+  - `settings.rs`, `jsonc.rs` — settings loading/validation
+  - `ui/mod.rs` — GPUI panel, status item, actions, worker thread, save-triggered reload, inspector source jumping (feature `ui`)
+- **`crates/zed`** — minimal `flutter_support` hooks: initialization, panel/status registration, dock persistence, and the buffer-save watcher.
+- **`crates/settings_content` / `crates/settings`** — `flutter` settings schema and VS Code import field initialization.
+- **`crates/editor` / `crates/lsp` / `crates/project`** — general Dart/Flutter LSP compatibility fixes (not feature-gated; affect all languages and should be reviewed separately).
+- **`assets/icons/flutter.svg`, `crates/icons`, `crates/assets/build.rs`** — Flutter icon asset and embedded asset rebuild tracking.
+- **`scripts/sync-upstream.sh`** — rebase the fork onto a stable Zed tag.
+- **`.github/workflows/flutter-upstream-check.yml`** — CI checks for the core crate, GPUI integration, and integrated `zed` build.
+
+---
+
+## Contributing
+
+This project exists as a community effort because one maintainer cannot finish all the missing Dart/Flutter tooling alone. Contributions of code, testing, design, docs, and issue triage are all welcome.
+
+**Good first areas:**
+
+1. **Dart/Flutter refactoring and interactive LSP features** — code actions, quick fixes, organize imports, fix-all, and tests.
+2. **Flutter icon rendering/polish** — improve the icon asset and theming across the dock and status bar.
+3. **Wire partial features** — closing labels in the Dart editor, launch-configuration selection in Run, device polling, docked DevTools.
+4. **Widget inspector depth** — properties panel, parent chain, richer tree details.
+5. **Debugging** — Dart debug adapter, breakpoints, stepping, variables/watch.
+6. **Pubspec awareness** — detect `pubspec.yaml` changes and offer/run Pub Get.
+7. **Tests and CI** — integration tests for save-triggered reload, dock persistence, click-to-source, Select Widget polling, and settings schema/runtime parity.
+8. **Packaging** — reproducible Linux releases (`tar.gz`/`.deb`), checksums, and macOS/Windows builds and testing.
+
+How to get involved:
+
+- Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`FLUTTER.md`](./FLUTTER.md).
+- Open an issue using the **Flutter fork bug report** or **Flutter fork feature request** templates.
+- Pick a roadmap item, comment on its issue (or open one), and start with a small focused PR.
+- For UI/inspector/menu changes, include before/after screenshots or a short GIF and note the platform and Flutter version you tested with.
+- If you plan to send a change upstream to Zed later, read [`UPSTREAM_CONTRIBUTING.md`](./UPSTREAM_CONTRIBUTING.md); upstream has its own design, AI, and CLA policies.
+
+Keep Flutter-specific code in `crates/flutter`, keep hooks in existing crates minimal and behind `flutter_support`, and avoid unrelated refactoring in the same PR.
+
+---
+
+## Roadmap and upstream sync
+
+See [`FLUTTER.md`](./FLUTTER.md#roadmap--good-first-issues) for the full roadmap and known limitations. The fork is based on Zed v1.33.0. To rebase onto a newer stable Zed tag:
+
+```bash
+./scripts/sync-upstream.sh v1.33.0
+```
+
+The `upstream` remote points at `zed-industries/zed`; `origin` points at this fork.
+
+---
+
+## License and attribution
+
+This fork is based on [Zed](https://github.com/zed-industries/zed), licensed primarily under **GPL-3.0-or-later**, with Apache-2.0 components where marked. See [`LICENSE-GPL`](./LICENSE-GPL), [`LICENSE-APACHE`](./LICENSE-APACHE), and `legal/` for upstream license information. If you distribute binaries built from this fork, provide the corresponding source and preserve upstream license notices.
+
+This is an unofficial fork and is not affiliated with or endorsed by Zed Industries or Google/Flutter. Do not present builds from this repository as official Zed or Flutter releases.

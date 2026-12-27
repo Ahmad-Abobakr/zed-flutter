@@ -1,20 +1,19 @@
 ## Summary
 
-What problem does this solve, how, and why does this change matter?
-Use "Closes #123" for each issue resolved.
-Include artifacts produced when testing: before/after screenshots, GIFs, videos, benchmarks.
+What does this change, and why is it useful for the Flutter fork?
+Link related issues with "Closes #123" where applicable.
 
 ## Testing
 
-Manually test your changes; report results, mention platforms if relevant.
-How can reviewers test this easily? Include setup and steps.
+- [ ] `cargo test -p flutter`
+- [ ] `cargo check -p flutter --features ui`
+- [ ] `cargo check -p zed --features flutter_support`
+- [ ] Manually tested in Zed with `--features flutter_support` (describe platform, Flutter version, and steps)
 
-## Self-review
+Add screenshots/GIFs for UI, inspector, or panel changes, and note any remaining limitations.
 
-- [ ] I've reviewed my diff for quality, security, reliability, and performance.
-- [ ] UI changes follow the [checklist](https://zed.dev/docs/development/ui-checklist).
-- [ ] Tests cover the new or changed behavior.
+## Notes for reviewers
 
-Release Notes:
-
-- N/A or Added/Fixed/Improved ...
+- Does this touch files outside `crates/flutter`? If so, explain why and whether the change affects all languages/platforms.
+- If settings changed, were both `crates/flutter/src/settings.rs` and `crates/settings_content/src/settings_content.rs` updated?
+- For UI changes, screenshots or a short GIF are appreciated.
