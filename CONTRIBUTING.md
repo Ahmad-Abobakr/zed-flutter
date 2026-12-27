@@ -73,10 +73,6 @@ By contributing, you agree that your contributions are provided under the reposi
 
 ## Upstream changes
 
-To rebase this fork onto a stable Zed tag:
+This public repository uses a compact source-snapshot history (one Zed v1.33.0 snapshot commit plus fork commits) to keep clones small. `upstream` points at `zed-industries/zed`; `origin` points at this fork.
 
-```bash
-./scripts/sync-upstream.sh v1.33.0
-```
-
-`upstream` points at `zed-industries/zed`; `origin` points at this fork. Rebase carefully and re-run the Flutter checks after syncing.
+`./scripts/sync-upstream.sh v1.33.0` is a maintainer helper for full-history branches and refuses to run on the snapshot-history branch. If you are preparing a change for upstream, compare against the v1.33.0 snapshot and follow [`UPSTREAM_CONTRIBUTING.md`](./UPSTREAM_CONTRIBUTING.md) before opening a PR in `zed-industries/zed`.

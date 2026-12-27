@@ -168,7 +168,7 @@ The fork intentionally extends Zed's settings schema with a top-level `flutter` 
 - `crates/settings_content/src/settings_content.rs` and `crates/settings/src/vscode_import.rs` — fork settings schema and VS Code import field initialization.
 - `crates/editor/src/code_actions.rs`, `crates/lsp/src/lsp.rs`, `crates/project/src/lsp_command.rs`, `crates/project/src/lsp_store.rs` — general Dart/Flutter LSP compatibility fixes (code action kinds/refresh/trigger handling and Material icon doc cleanup). These are not feature-gated and affect all languages; reviewers should evaluate them separately.
 - `assets/icons/flutter.svg`, `crates/icons/src/icons.rs`, `crates/assets/build.rs` — Flutter icon asset and rebuild tracking.
-- `scripts/sync-upstream.sh` — rebase the fork onto a stable Zed tag.
+- `scripts/sync-upstream.sh` — maintainer helper to rebase a full-history branch onto a stable Zed tag (requires upstream history; the public branch uses a small source-snapshot history).
 - `.github/workflows/flutter-upstream-check.yml` — CI checks for the core crate, GPUI crate, and integrated `zed` build.
 
 ---
@@ -209,11 +209,12 @@ See **[CONTRIBUTING.md](./CONTRIBUTING.md)** for the full contribution guide, re
 Useful commands:
 
 ```bash
-# Sync fork commit history onto a stable Zed release tag
-./scripts/sync-upstream.sh v1.33.0
-
 # Core Flutter crate tests
 cargo test -p flutter
+
+# Maintainer sync of a full-history branch onto a stable Zed tag
+# (does not apply to the public source-snapshot branch)
+./scripts/sync-upstream.sh v1.33.0
 ```
 
 ---

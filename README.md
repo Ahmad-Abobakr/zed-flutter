@@ -192,18 +192,16 @@ Keep Flutter-specific code in `crates/flutter`, keep hooks in existing crates mi
 
 ## Roadmap and upstream sync
 
-See [`FLUTTER.md`](./FLUTTER.md#roadmap--good-first-issues) for the full roadmap and known limitations. The fork is based on Zed v1.33.0. To rebase onto a newer stable Zed tag:
+See [`FLUTTER.md`](./FLUTTER.md#roadmap--good-first-issues) for the full roadmap and known limitations.
 
-```bash
-./scripts/sync-upstream.sh v1.33.0
-```
+This public repository uses a compact **source-snapshot history** to keep clones small: the first commit is a snapshot of upstream Zed v1.33.0 (`3b41dc2616`), followed by this fork's commits only. Upstream license files, notices, and complete source are preserved in the tree. This does not remove any GPL rights; it only omits upstream Git history from the public branch.
 
-The `upstream` remote points at `zed-industries/zed`; `origin` points at this fork.
+The `upstream` remote points at `zed-industries/zed`; `origin` points at this fork. `scripts/sync-upstream.sh` is a maintainer helper that rebases a full-history branch onto a stable Zed tag (it requires a clone/branch that shares history with upstream), and refuses to run on the snapshot-history branch.
 
 ---
 
 ## License and attribution
 
-This fork is based on [Zed](https://github.com/zed-industries/zed), licensed primarily under **GPL-3.0-or-later**, with Apache-2.0 components where marked. See [`LICENSE-GPL`](./LICENSE-GPL), [`LICENSE-APACHE`](./LICENSE-APACHE), and `legal/` for upstream license information. If you distribute binaries built from this fork, provide the corresponding source and preserve upstream license notices.
+This fork is based on [Zed](https://github.com/zed-industries/zed) v1.33.0 (upstream commit `3b41dc2616`), licensed primarily under **GPL-3.0-or-later**, with Apache-2.0 components where marked. See [`LICENSE-GPL`](./LICENSE-GPL), [`LICENSE-APACHE`](./LICENSE-APACHE), and `legal/` for upstream license information. If you distribute binaries built from this fork, provide the corresponding source and preserve upstream license notices.
 
 This is an unofficial fork and is not affiliated with or endorsed by Zed Industries or Google/Flutter. Do not present builds from this repository as official Zed or Flutter releases.

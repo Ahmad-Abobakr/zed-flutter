@@ -36,6 +36,14 @@ if ! git show-ref --verify --quiet "refs/heads/$FORK_BRANCH"; then
 fi
 
 git switch "$FORK_BRANCH"
+
+if ! git merge-base --is-ancestor "$TAG" HEAD; then
+  echo "Current branch does not share history with $TAG." >&2
+  echo "The public flutter-support branch uses a source-snapshot history; run this" >&2
+  echo "helper from a full-history clone/branch instead." >&2
+  exit 1
+fi
+
 git rebase "$TAG"
 
 echo "Rebased $FORK_BRANCH onto $TAG"
