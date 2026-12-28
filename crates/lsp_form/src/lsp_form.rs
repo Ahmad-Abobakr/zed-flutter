@@ -282,13 +282,14 @@ impl LspFormFieldDelegate {
                     })
                     .collect()
             } else {
+                let cancel_flag = AtomicBool::new(false);
                 match_strings(
-                    candidates,
+                    candidates.as_slice(),
                     &query,
                     false,
                     true,
                     100,
-                    Arc::new(AtomicBool::new(false)),
+                    &cancel_flag,
                     background,
                 )
                 .await
@@ -565,7 +566,7 @@ impl PickerDelegate for LspFormFieldDelegate {
 
                 cx.spawn_in(window, async move |picker, cx| {
                     let mut matches = match_path_sets(
-                        candidate_sets,
+                        &candidate_sets,
                         &query,
                         &None,
                         PathMatchOptions {
