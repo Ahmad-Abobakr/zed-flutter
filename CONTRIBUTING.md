@@ -21,6 +21,7 @@ See [README.md](./README.md#quick-start-build-from-source-linux) and [FLUTTER.md
 
 ```bash
 ./script/linux
+./script/test-package-deb
 cargo test -p flutter
 cargo check -p flutter --features ui
 cargo check -p zed --features flutter_support

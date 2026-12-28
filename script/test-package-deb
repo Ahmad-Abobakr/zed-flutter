@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+
+# Exercise script/package-deb end to end with a tiny fake bundle. This does not
+# need a compiled Zed binary and verifies the package layout plus the postinst
+# and postrm migration logic that updates an existing ~/.local/zed.app.
+
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+archive_root="$work_dir/archive/zed.app"
+mkdir -p \
+    "$archive_root/bin" \
+    "$archive_root/libexec" \
+    "$archive_root/lib" \
+    "$archive_root/share/icons/hicolor/512x512/apps" \
+    "$archive_root/share/icons/hicolor/1024x1024/apps" \
+    "$archive_root/share/applications"
+for binary in bin/zed libexec/zed-editor; do
+    printf '#!/bin/sh\necho fake-zed\n' > "$archive_root/$binary"
+    chmod 755 "$archive_root/$binary"
+done
+printf 'lib\n' > "$archive_root/lib/libfake.so"
+cp "$repo_root/crates/zed/resources/app-icon.png" \
+    "$archive_root/share/icons/hicolor/512x512/apps/zed.png"
+cp "$repo_root/crates/zed/resources/app-icon@2x.png" \
+    "$archive_root/share/icons/hicolor/1024x1024/apps/zed.png"
+cp "$repo_root/crates/zed/resources/zed.desktop.in" \
+    "$archive_root/share/applications/dev.zed.Zed.desktop"
+sed -i 's/\$APP_CLI/zed/g; s/\$APP_ARGS/%U/g; s/\$APP_ICON/zed/g; s/\$APP_NAME/Zed/g; s/\$DO_STARTUP_NOTIFY/true/g' \
+    "$archive_root/share/applications/dev.zed.Zed.desktop"
+printf '# licenses\n' > "$archive_root/licenses.md"
+
+bundle="$work_dir/zed-linux-$(uname -m).tar.gz"
+tar -czf "$bundle" -C "$work_dir/archive" zed.app
+
+"$repo_root/script/package-deb" \
+    --archive "$bundle" \
+    --version "1.33.0+test.1-1" \
+    --output "$work_dir/out" >/dev/null
+
+deb=$(find "$work_dir/out" -maxdepth 1 -name '*.deb' -print -quit)
+test -n "$deb"
+
+package=$(dpkg-deb -f "$deb" Package)
+version=$(dpkg-deb -f "$deb" Version)
+test "$package" = "zed-flutter"
+test "$version" = "1.33.0+test.1-1"
+
+contents=$(dpkg-deb -c "$deb")
+grep -q 'usr/lib/zed-flutter/zed.app/libexec/zed-editor' <<<"$contents"
+grep -q 'usr/lib/zed-flutter/zed.app/bin/zed' <<<"$contents"
+grep -q 'usr/bin/zed-flutter -> ../lib/zed-flutter/zed.app/bin/zed' <<<"$contents"
+grep -q 'usr/share/applications/dev.zed.Zed-flutter.desktop' <<<"$contents"
+
+extract_dir="$work_dir/extract"
+control_dir="$work_dir/control"
+dpkg-deb -x "$deb" "$extract_dir"
+dpkg-deb -e "$deb" "$control_dir"
+app_dir="$extract_dir/usr/lib/zed-flutter/zed.app"
+system_desktop="$extract_dir/usr/share/applications/dev.zed.Zed-flutter.desktop"
+test -x "$app_dir/libexec/zed-editor"
+test -x "$app_dir/bin/zed"
+
+# Rewrite the maintainer scripts to point at the extracted test tree.
+sed \
+    -e "s|^APP_DIR=.*|APP_DIR=$app_dir|" \
+    -e "s|^SYSTEM_DESKTOP=.*|SYSTEM_DESKTOP=$system_desktop|" \
+    "$control_dir/postinst" > "$work_dir/postinst"
+sed \
+    -e "s|^[[:space:]]*APP_DIR=.*|APP_DIR=$app_dir|" \
+    -e "s|^[[:space:]]*SYSTEM_DESKTOP=.*|SYSTEM_DESKTOP=$system_desktop|" \
+    "$control_dir/postrm" > "$work_dir/postrm"
+chmod 755 "$work_dir/postinst" "$work_dir/postrm"
+
+# Case 1: an existing ~/.local/zed.app installation and desktop entry. The
+# package layout should be linked in place, preserving the desktop entry.
+home_one="$work_dir/home-one"
+mkdir -p \
+    "$home_one/.local/zed.app/bin" \
+    "$home_one/.local/zed.app/libexec" \
+    "$home_one/.local/bin" \
+    "$home_one/.local/share/applications"
+printf '#!/bin/sh\n' > "$home_one/.local/zed.app/bin/zed"
+chmod 755 "$home_one/.local/zed.app/bin/zed"
+printf '#!/bin/sh\n' > "$home_one/.local/zed.app/libexec/zed-editor"
+chmod 755 "$home_one/.local/zed.app/libexec/zed-editor"
+ln -s "$home_one/.local/zed.app/bin/zed" "$home_one/.local/bin/zed"
+printf '[Desktop Entry]\nName=Existing\n' > \
+    "$home_one/.local/share/applications/dev.zed.Zed.desktop"
+existing_desktop=$(cat "$home_one/.local/share/applications/dev.zed.Zed.desktop")
+
+ZED_FLUTTER_HOME="$home_one" sh "$work_dir/postinst" configure
+test -L "$home_one/.local/zed.app"
+test "$(readlink "$home_one/.local/zed.app")" = "$app_dir"
+test "$(cat "$home_one/.local/share/applications/dev.zed.Zed.desktop")" = "$existing_desktop"
+test "$(readlink "$home_one/.local/bin/zed")" = "$home_one/.local/zed.app/bin/zed"
+
+# Case 2: a local bin symlink without a desktop entry gets a package desktop
+# entry pointing at the local install.
+home_two="$work_dir/home-two"
+mkdir -p "$home_two/.local/bin" "$home_two/.local/share/applications"
+ln -s "$home_two/.local/zed.app/bin/zed" "$home_two/.local/bin/zed"
+ZED_FLUTTER_HOME="$home_two" sh "$work_dir/postinst" configure
+test -L "$home_two/.local/zed.app"
+desktop="$home_two/.local/share/applications/dev.zed.Zed.desktop"
+grep -q '^Exec=' "$desktop"
+grep -q 'Installed by zed-flutter package' "$desktop"
+grep -q 'TryExec=/tmp/\|TryExec=.*/zed.app/bin/zed' "$desktop"
+grep -q '^Icon=' "$desktop"
+
+# Case 3: removing the package unlinks the local migration links and generated
+# desktop entry, without touching an unrelated local app directory.
+ZED_FLUTTER_HOME="$home_one" sh "$work_dir/postrm" remove
+test ! -L "$home_one/.local/zed.app"
+test ! -L "$home_one/.local/bin/zed"
+test -f "$home_one/.local/share/applications/dev.zed.Zed.desktop"
+
+ZED_FLUTTER_HOME="$home_two" sh "$work_dir/postrm" remove
+test ! -L "$home_two/.local/zed.app"
+test ! -L "$home_two/.local/bin/zed"
+test ! -e "$desktop"
+
+printf 'package-deb tests passed\n'

@@ -288,6 +288,7 @@ pub enum IconName {
     UserGroup,
     UserRoundPen,
     Warning,
+    WidgetInspector,
     WholeWord,
     XCircle,
     XCircleFilled,

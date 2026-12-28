@@ -2287,7 +2287,7 @@ fn load_embedded_fonts(cx: &App) {
 
     cx.foreground_executor().block_on(executor.scoped(|scope| {
         for font_path in &font_paths {
-            if !font_path.ends_with(".ttf") {
+            if !font_path.ends_with(".ttf") && !font_path.ends_with(".otf") {
                 continue;
             }
 

@@ -189,7 +189,7 @@ fn is_lower_identifier(segment: &str) -> bool {
 /// Replace string literals and comments with spaces so parentheses inside them
 /// are ignored. The returned vector has the same length as the input and
 /// preserves newlines (so line numbers stay aligned).
-fn mask_non_code(source: &[u8]) -> Vec<u8> {
+pub(crate) fn mask_non_code(source: &[u8]) -> Vec<u8> {
     let mut masked = source.to_vec();
     let mut index = 0usize;
 

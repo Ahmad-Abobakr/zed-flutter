@@ -13,6 +13,8 @@ pub mod inspector;
 pub mod jsonc;
 pub mod launch;
 pub mod logs;
+mod material_icons_data;
+pub mod material_icons;
 pub mod process;
 pub mod project;
 pub mod protocol;

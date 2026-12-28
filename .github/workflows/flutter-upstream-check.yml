@@ -17,8 +17,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache Rust dependencies/build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: flutter-checks-linux
+          cache-on-failure: true
+
       - name: Install Linux dependencies
         run: ./script/linux
+
+      - name: Test Linux .deb packaging script
+        run: ./script/test-package-deb
 
       - name: Run Flutter core tests
         run: cargo test --locked -p flutter

@@ -20,6 +20,8 @@ use ui::{
 use workspace::dock::{DockPosition, PanelEvent};
 use workspace::{HideStatusItem, ItemHandle, Panel, StatusItemView, Workspace};
 
+mod icons;
+
 use crate::devices::{Device, parse_devices, select_device};
 use crate::devtools::devtools_from_vm_service;
 use crate::diagnostics::run_doctor;
@@ -1212,19 +1214,25 @@ impl Render for FlutterPanel {
             .gap_0p5()
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
                     .justify_between()
+                    .items_center()
                     .gap_2()
                     .pb_1()
-                    .child(Label::new("Widget Inspector").size(LabelSize::Small))
+                    .child(
+                        Label::new("Widget Inspector")
+                            .size(LabelSize::Small)
+                            .flex_shrink_0(),
+                    )
                     .when_some(inspector_status, |this, status| {
                         this.child(
                             div()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_ellipsis()
+                                .truncate()
                                 .text_xs()
                                 .text_color(muted_text)
                                 .child(status),
@@ -1259,9 +1267,12 @@ impl Render for FlutterPanel {
                 let click_node = node.clone();
                 h_flex()
                     .id(("flutter-inspector-row", index))
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
+                    .min_h(px(22.0))
                     .overflow_hidden()
+                    .items_center()
                     .pl(indent + px(4.0))
                     .pr_2()
                     .py_0p5()
@@ -1280,12 +1291,14 @@ impl Render for FlutterPanel {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .items_center()
                             .gap_1()
                             .child(
-                                div().min_w_0().overflow_hidden().text_ellipsis().child(
+                                div().min_w_0().overflow_hidden().child(
                                     Label::new(node.name)
                                         .size(LabelSize::Small)
-                                        .color(label_color),
+                                        .color(label_color)
+                                        .truncate(),
                                 ),
                             )
                             .when_some(display_desc, |this, desc| {
@@ -1293,7 +1306,7 @@ impl Render for FlutterPanel {
                                     div()
                                         .min_w_0()
                                         .overflow_hidden()
-                                        .text_ellipsis()
+                                        .truncate()
                                         .text_xs()
                                         .text_color(muted_text)
                                         .child(format!("— {desc}")),
@@ -1303,9 +1316,9 @@ impl Render for FlutterPanel {
                     .child(
                         div()
                             .flex_shrink_0()
+                            .min_w_0()
                             .max_w(px(140.0))
-                            .overflow_hidden()
-                            .text_ellipsis()
+                            .truncate()
                             .text_xs()
                             .text_color(muted_text)
                             .when_some(location_label, |this, loc| this.child(loc)),
@@ -1523,6 +1536,7 @@ impl Render for FlutterPanel {
                             },
                         )
                         .label_size(LabelSize::Small)
+                        .start_icon(ui::Icon::new(IconName::WidgetInspector))
                         .disabled(!is_running)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_inspector_extension(InspectorToggle::SelectWidgetMode, cx)
@@ -1597,6 +1611,8 @@ pub fn notify_file_saved(workspace: &Workspace, path: PathBuf, cx: &mut App) {
 }
 
 pub fn init(cx: &mut App) {
+    icons::init(cx);
+
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &Run, _, cx| {

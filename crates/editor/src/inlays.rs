@@ -19,7 +19,7 @@ pub mod inlay_hints;
 
 use std::sync::OnceLock;
 
-use gpui::{Context, HighlightStyle, Hsla, Rgba, Task};
+use gpui::{Context, HighlightStyle, Hsla, Rgba, SharedString, Task};
 use multi_buffer::Anchor;
 use project::{InlayHint, InlayId};
 use text::Rope;
@@ -54,6 +54,10 @@ pub struct Inlay {
 pub enum InlayContent {
     Text(text::Rope),
     Color(Hsla),
+    Glyph {
+        text: text::Rope,
+        font_family: SharedString,
+    },
 }
 
 impl Inlay {
@@ -115,10 +119,26 @@ impl Inlay {
         }
     }
 
+    pub fn glyph(
+        id: usize,
+        position: Anchor,
+        glyph: char,
+        font_family: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: InlayId::Custom(id),
+            position,
+            content: InlayContent::Glyph {
+                text: Rope::from(glyph.to_string()),
+                font_family: font_family.into(),
+            },
+        }
+    }
+
     pub fn text(&self) -> &Rope {
         static COLOR_TEXT: OnceLock<Rope> = OnceLock::new();
         match &self.content {
-            InlayContent::Text(text) => text,
+            InlayContent::Text(text) | InlayContent::Glyph { text, .. } => text,
             InlayContent::Color(_) => COLOR_TEXT.get_or_init(|| Rope::from("◼")),
         }
     }

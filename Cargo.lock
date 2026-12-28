@@ -6483,8 +6483,10 @@ name = "flutter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "editor",
  "gpui",
  "log",
+ "multi_buffer",
  "project",
  "regex",
  "serde",

@@ -1144,6 +1144,24 @@ impl CompletionsMenu {
                                     .into_any_element()
                             })
                             .or_else(|| {
+                                crate::completion_icons::completion_icon(completion, cx).map(
+                                    |icon| {
+                                        div()
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .size_4()
+                                            .font_family(icon.font_family)
+                                            .text_size(px(14.0))
+                                            .line_height(gpui::relative(1.0))
+                                            .text_color(cx.theme().colors().icon)
+                                            .child(icon.glyph.to_string())
+                                            .into_any_element()
+                                    },
+                                )
+                            })
+                            .or_else(|| {
                                 completion.icon_path.as_ref().map(|path| {
                                     Icon::from_path(path)
                                         .size(IconSize::XSmall)

@@ -65,6 +65,7 @@ pub mod test;
 mod clipboard;
 mod code_actions;
 mod columnar_selection;
+mod completion_icons;
 mod completions;
 mod config;
 mod cursor_animation;
@@ -80,6 +81,7 @@ pub(crate) use actions::*;
 pub use clipboard::ClipboardSelection;
 pub use code_actions::CodeActionProvider;
 use collections::TypeIdHashMap;
+pub use completion_icons::{CompletionIcon, CompletionIconProvider, set_completion_icon_provider};
 pub use completions::CompletionProvider;
 #[cfg(test)]
 pub(crate) use completions::snippet_candidate_suffixes;

@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+
+# Package a previously built Linux bundle (from script/bundle-linux) into a
+# Debian package for the Flutter fork.
+#
+# The package installs a self-contained zed.app under /usr/lib/zed-flutter and
+# a /usr/bin/zed-flutter launcher. When installed with sudo by a user that
+# already has a local Zed installation at ~/.local/zed.app, postinst replaces
+# that directory with a symlink to the packaged app. Subsequent package
+# upgrades then update the local installation automatically.
+
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: script/package-deb [options]
+
+Options:
+  --archive <path>     Bundle archive from script/bundle-linux
+                       (default: target/release/zed-linux-<machine>.tar.gz)
+  --output <dir>       Directory for the resulting .deb (default: dist)
+  --version <version>  Debian package version
+                       (default: <zed crate version>+git.<sha>-1)
+  --maintainer <name>  Maintainer field for DEBIAN/control
+  -h, --help           Show this help
+EOF
+}
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo_root"
+
+archive=""
+output_dir="dist"
+version=""
+maintainer="Zed Flutter Fork <noreply@github.com>"
+package_name="zed-flutter"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --archive)
+            archive=${2:?--archive requires a path}
+            shift 2
+            ;;
+        --output)
+            output_dir=${2:?--output requires a directory}
+            shift 2
+            ;;
+        --version)
+            version=${2:?--version requires a value}
+            shift 2
+            ;;
+        --maintainer)
+            maintainer=${2:?--maintainer requires a value}
+            shift 2
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+machine_arch=$(uname -m)
+deb_arch=$(dpkg --print-architecture)
+
+if [[ -z "$archive" ]]; then
+    archive="target/release/zed-linux-${machine_arch}.tar.gz"
+fi
+if [[ ! -f "$archive" ]]; then
+    echo "Bundle archive not found: $archive" >&2
+    echo "Run script/bundle-linux first, or pass --archive <path>." >&2
+    exit 1
+fi
+
+if [[ -z "$version" ]]; then
+    base_version=$(awk '
+        /^\[package\]/ { in_package = 1; next }
+        /^\[/ { if (in_package) exit }
+        in_package && /^version = / {
+            gsub(/"/, "", $3)
+            print $3
+            exit
+        }
+    ' crates/zed/Cargo.toml)
+    if [[ -z "$base_version" ]]; then
+        echo "Could not determine the zed crate version from crates/zed/Cargo.toml." >&2
+        exit 1
+    fi
+    short_sha=$(git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)
+    version="${base_version}+git.${short_sha}-1"
+fi
+
+if command -v dpkg >/dev/null 2>&1; then
+    dpkg --validate-version "$version" >/dev/null 2>&1 || {
+        echo "Invalid Debian package version: $version" >&2
+        exit 1
+    }
+fi
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+tar -xzf "$archive" -C "$work_dir"
+app_dir=$(find "$work_dir" -maxdepth 1 -type d -name 'zed*.app' | head -n 1)
+if [[ -z "$app_dir" || ! -x "$app_dir/libexec/zed-editor" || ! -x "$app_dir/bin/zed" ]]; then
+    echo "Archive $archive does not contain a usable zed.app bundle." >&2
+    exit 1
+fi
+
+pkg_root="$work_dir/pkg"
+install -d \
+    "$pkg_root/DEBIAN" \
+    "$pkg_root/usr/bin" \
+    "$pkg_root/usr/lib/zed-flutter" \
+    "$pkg_root/usr/share/applications" \
+    "$pkg_root/usr/share/icons/hicolor/512x512/apps" \
+    "$pkg_root/usr/share/icons/hicolor/1024x1024/apps" \
+    "$pkg_root/usr/share/doc/zed-flutter"
+
+cp -a "$app_dir" "$pkg_root/usr/lib/zed-flutter/zed.app"
+chmod 755 \
+    "$pkg_root/usr/lib/zed-flutter/zed.app/bin/zed" \
+    "$pkg_root/usr/lib/zed-flutter/zed.app/libexec/zed-editor"
+
+ln -s ../lib/zed-flutter/zed.app/bin/zed "$pkg_root/usr/bin/zed-flutter"
+
+for size in 512x512 1024x1024; do
+    icon="$pkg_root/usr/lib/zed-flutter/zed.app/share/icons/hicolor/$size/apps/zed.png"
+    if [[ -f "$icon" ]]; then
+        cp "$icon" "$pkg_root/usr/share/icons/hicolor/$size/apps/zed.png"
+    fi
+done
+
+DO_STARTUP_NOTIFY=true \
+APP_CLI="/usr/bin/zed-flutter" \
+APP_ICON="zed" \
+APP_ARGS="%U" \
+APP_NAME="Zed Flutter" \
+APP_ID="dev.zed.Zed-flutter" \
+    envsubst < crates/zed/resources/zed.desktop.in \
+    > "$pkg_root/usr/share/applications/dev.zed.Zed-flutter.desktop"
+chmod 644 "$pkg_root/usr/share/applications/dev.zed.Zed-flutter.desktop"
+
+if [[ -f "$app_dir/licenses.md" ]]; then
+    cp "$app_dir/licenses.md" "$pkg_root/usr/share/doc/zed-flutter/licenses.md"
+fi
+if [[ -f LICENSE-GPL ]]; then
+    cp LICENSE-GPL "$pkg_root/usr/share/doc/zed-flutter/LICENSE-GPL"
+fi
+if [[ -f assets/fonts/material-icons/MaterialIcons_LICENSE.txt ]]; then
+    cp assets/fonts/material-icons/MaterialIcons_LICENSE.txt \
+        "$pkg_root/usr/share/doc/zed-flutter/MaterialIcons_LICENSE.txt"
+fi
+
+cat > "$pkg_root/usr/share/doc/zed-flutter/copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: zed-flutter
+Upstream-Contact: https://github.com/Ahmad-Abobakr/zed-flutter
+Source: https://github.com/Ahmad-Abobakr/zed-flutter
+Comment: Unofficial experimental Flutter fork of Zed. See licenses.md for the
+ full third-party license text bundled with the application.
+
+Files: *
+Copyright: Zed Industries and contributors
+License: GPL-3.0-or-later
+
+Files: assets/fonts/material-icons/*
+Copyright: Google LLC
+License: CC-BY-4.0
+ See MaterialIcons_LICENSE.txt.
+EOF
+
+cat > "$pkg_root/DEBIAN/control" <<EOF
+Package: ${package_name}
+Version: ${version}
+Section: editors
+Priority: optional
+Architecture: ${deb_arch}
+Maintainer: ${maintainer}
+Installed-Size: $(du -sk "$pkg_root/usr" | cut -f1)
+Depends: libc6, libgcc-s1, libatomic1, libasound2t64 | libasound2, libglib2.0-0t64 | libglib2.0-0
+Recommends: xdg-desktop-portal
+Description: Unofficial experimental Flutter fork of the Zed editor
+ Zed with integrated Flutter tooling, a widget inspector, inline Material
+ icon previews and completion icons, and general interactive LSP
+ refactoring support.
+ .
+ This package installs a self-contained zed.app under
+ /usr/lib/zed-flutter/zed.app and a /usr/bin/zed-flutter launcher.
+ When installed with sudo by a user that already has a local Zed
+ installation at ~/.local/zed.app, the package replaces that directory
+ with a symlink to the packaged app so package updates are picked up
+ automatically.
+EOF
+
+cat > "$pkg_root/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -eu
+
+APP_DIR=/usr/lib/zed-flutter/zed.app
+SYSTEM_DESKTOP=/usr/share/applications/dev.zed.Zed-flutter.desktop
+
+target_user="${ZED_FLUTTER_USER:-}"
+if [ -z "$target_user" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    target_user="$SUDO_USER"
+fi
+
+target_home="${ZED_FLUTTER_HOME:-}"
+if [ -z "$target_home" ] && [ -n "$target_user" ]; then
+    target_home=$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6 || true)
+fi
+if [ -z "$target_home" ] && [ -n "${HOME:-}" ] && { [ -e "$HOME/.local/zed.app" ] || [ -L "$HOME/.local/zed.app" ]; }; then
+    target_home="$HOME"
+    target_user=$(id -un 2>/dev/null || true)
+fi
+
+owner_group() {
+    if [ -n "${target_user:-}" ]; then
+        id -gn "$target_user" 2>/dev/null || echo "$target_user"
+    fi
+}
+
+if [ -n "${target_home:-}" ] && [ -d "$target_home" ]; then
+    local_app="$target_home/.local/zed.app"
+    should_update=0
+    if [ -n "${ZED_FLUTTER_HOME:-}" ]; then
+        should_update=1
+    elif [ -e "$local_app" ] || [ -L "$local_app" ] || [ -L "$target_home/.local/bin/zed" ]; then
+        should_update=1
+    fi
+
+    if [ "$should_update" = 1 ]; then
+        if [ -e "$local_app" ] && [ ! -L "$local_app" ] \
+            && [ ! -e "$local_app/bin/zed" ] && [ ! -e "$local_app/libexec/zed-editor" ]; then
+            echo "zed-flutter: $local_app does not look like a Zed installation; leaving it unchanged." >&2
+        else
+            resolved_app=$(readlink -f "$APP_DIR" 2>/dev/null || echo "$APP_DIR")
+            resolved_local=$(readlink -f "$local_app" 2>/dev/null || true)
+            if [ ! -L "$local_app" ] || { [ "$(readlink "$local_app" 2>/dev/null || true)" != "$APP_DIR" ] \
+                && [ "$resolved_local" != "$resolved_app" ]; }; then
+                rm -rf "$local_app"
+                ln -s "$APP_DIR" "$local_app"
+            fi
+            if [ "$(id -u)" = 0 ] && [ -n "${target_user:-}" ]; then
+                chown -h "$target_user:$(owner_group)" "$local_app" 2>/dev/null || true
+            fi
+
+            if [ "$(id -u)" = 0 ] && [ -n "${target_user:-}" ]; then
+                group=$(owner_group)
+                install -d -o "$target_user" -g "$group" \
+                    "$target_home/.local" \
+                    "$target_home/.local/bin" \
+                    "$target_home/.local/share" \
+                    "$target_home/.local/share/applications" 2>/dev/null || true
+            else
+                mkdir -p "$target_home/.local/bin" "$target_home/.local/share/applications"
+            fi
+
+            bin_link="$target_home/.local/bin/zed"
+            if [ ! -e "$bin_link" ] && [ ! -L "$bin_link" ]; then
+                ln -s "$local_app/bin/zed" "$bin_link"
+                if [ "$(id -u)" = 0 ] && [ -n "${target_user:-}" ]; then
+                    chown -h "$target_user:$(owner_group)" "$bin_link" 2>/dev/null || true
+                fi
+            fi
+
+            desktop_file="$target_home/.local/share/applications/dev.zed.Zed.desktop"
+            if [ ! -e "$desktop_file" ] && [ -f "$SYSTEM_DESKTOP" ]; then
+                sed \
+                    -e "s|^TryExec=.*|TryExec=$local_app/bin/zed|" \
+                    -e "s|^Exec=/usr/bin/zed-flutter|Exec=$local_app/bin/zed|" \
+                    -e "s|^Icon=.*|Icon=$local_app/share/icons/hicolor/512x512/apps/zed.png|" \
+                    "$SYSTEM_DESKTOP" > "$desktop_file"
+                printf '\n# Installed by zed-flutter package: remove on package uninstall.\n' >> "$desktop_file"
+                chmod 644 "$desktop_file"
+                if [ "$(id -u)" = 0 ] && [ -n "${target_user:-}" ]; then
+                    chown "$target_user:$(owner_group)" "$desktop_file" 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+fi
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications 2>/dev/null || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
+fi
+exit 0
+EOF
+
+cat > "$pkg_root/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    remove|purge)
+        APP_DIR=/usr/lib/zed-flutter/zed.app
+        target_user="${ZED_FLUTTER_USER:-}"
+        if [ -z "$target_user" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+            target_user="$SUDO_USER"
+        fi
+        target_home="${ZED_FLUTTER_HOME:-}"
+        if [ -z "$target_home" ] && [ -n "$target_user" ]; then
+            target_home=$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6 || true)
+        fi
+        if [ -z "$target_home" ] && [ -n "${HOME:-}" ] && [ -L "$HOME/.local/zed.app" ]; then
+            target_home="$HOME"
+        fi
+
+        if [ -n "${target_home:-}" ] && [ -d "$target_home" ]; then
+            local_app="$target_home/.local/zed.app"
+            if [ -L "$local_app" ] && [ "$(readlink "$local_app" 2>/dev/null || true)" = "$APP_DIR" ]; then
+                rm -f "$local_app"
+                bin_link="$target_home/.local/bin/zed"
+                if [ -L "$bin_link" ] && [ "$(readlink "$bin_link" 2>/dev/null || true)" = "$local_app/bin/zed" ]; then
+                    rm -f "$bin_link"
+                fi
+                desktop_file="$target_home/.local/share/applications/dev.zed.Zed.desktop"
+                if [ -f "$desktop_file" ] && grep -q 'Installed by zed-flutter package' "$desktop_file" 2>/dev/null; then
+                    rm -f "$desktop_file"
+                fi
+            fi
+        fi
+        ;;
+esac
+exit 0
+EOF
+chmod 755 "$pkg_root/DEBIAN/postinst" "$pkg_root/DEBIAN/postrm"
+
+mkdir -p "$output_dir"
+output_dir=$(cd "$output_dir" && pwd)
+deb_path="$output_dir/${package_name}_${version}_${deb_arch}.deb"
+rm -f "$deb_path"
+dpkg-deb --root-owner-group --build "$pkg_root" "$deb_path"
+echo "$deb_path"

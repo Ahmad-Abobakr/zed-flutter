@@ -514,6 +514,7 @@ pub enum InlayId {
     EditPrediction(usize),
     DebuggerValue(usize),
     ReplResult(usize),
+    Custom(usize),
     // LSP
     Hint(usize),
     Color(usize),
@@ -527,6 +528,7 @@ impl InlayId {
             Self::Hint(id) => *id,
             Self::Color(id) => *id,
             Self::ReplResult(id) => *id,
+            Self::Custom(id) => *id,
         }
     }
 }
