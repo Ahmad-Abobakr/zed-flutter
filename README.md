@@ -24,11 +24,12 @@ See **[FLUTTER.md](./FLUTTER.md)** for the detailed feature matrix, settings ref
 - **Device discovery and selection** using `flutter devices --machine`, with refresh and device cycling.
 - **Run / Stop / Hot Reload / Hot Restart** driven through `flutter run --machine`.
 - **Reload on save** with debounce when `flutter.hot_reload_on_save` is `reload` or `restart`; covers manual saves and autosave.
-- **Pub actions and Doctor** — Pub Get, Upgrade, Outdated, and Doctor with output shown in the panel.
+- **Pub actions and Doctor** — Pub Get, Upgrade, Outdated, and Doctor run in a terminal tab so you can follow their output and errors live (the panel then reports the exit status).
+- **Terminal-integrated Run** — pressing **Run** starts the hosted Flutter session (reload/restart/inspector keep working through the daemon protocol) and opens a **Flutter: Run output** terminal tab tailing the session log, so build progress and errors print there live. A `flutter run` started outside the panel (for example in a terminal tab) is detected and shown in the panel status.
 - **Widget tree inspector** — fetches Flutter's widget summary tree and displays it as a selectable tree. Rows truncate cleanly and stay readable in narrow dock panels, and the **Select Widget** button carries a widget-inspector icon.
 - **Click-to-source** — selecting a widget row syncs Flutter's inspector selection and opens/highlights its Dart source location in Zed.
 - **Select Widget mode** — VS Code Flutter inspector-style selection: enable it, tap a widget in the running app, and Zed follows the selected widget's `creationLocation` and jumps to its source. Polling only runs while the mode is active.
-- **Inline Material icon previews** — in Dart files, `Icons.<name>` references render the matching glyph from the bundled Material Icons font inline in the editor, and matching completion suggestions show the icon glyph in the completion menu.
+- **Inline Material icon previews** — in Dart files, `Icons.<name>` references render the matching glyph from the bundled Material Icons font inline in the editor, matching completion suggestions show the icon glyph in the completion menu, and Dart's Material icon HTML in hover/completion documentation renders as the icon glyph instead of raw markup.
 - **Flutter debug toggles** — debug paint, baseline paint, repaint rainbow, performance overlay, inverted oversized images, and slow animations.
 - **Open DevTools** for the running VM (currently opens DevTools in the external browser).
 - **Interactive LSP refactoring** — includes upstream Zed PR #68403 (`interactiveResolve`, `command/resolve`, interactive enum picker), recorded as a separate general LSP commit rather than hidden behind `flutter_support`.

@@ -87,6 +87,34 @@ fn is_identifier_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
+/// Maps a Material icon HTML tag (`<i class="material-icons-outlined">today</i>`)
+/// found in Dart LSP documentation/hover text to a glyph.
+///
+/// The element's inner text is the base icon name, and the class carries the
+/// style variant (`material-icons`, `material-icons-outlined`, `-rounded`, or
+/// `-sharp`), so `today` + `outlined` resolves to the `today_outlined` glyph.
+pub fn glyph_for_html_icon(class_attr: &str, name: &str) -> Option<char> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let variant = class_attr.split_whitespace().find_map(|token| {
+        token
+            .strip_prefix("material-icons-")
+            .filter(|variant| !variant.is_empty())
+    });
+    if let Some(variant) = variant {
+        let suffix = format!("_{variant}");
+        if !name.ends_with(&suffix) {
+            let candidate = format!("{name}{suffix}");
+            if let Some(glyph) = glyph(&candidate) {
+                return Some(glyph);
+            }
+        }
+    }
+    glyph(name)
+}
+
 /// Maps a Dart analysis server completion item to a Material icon glyph.
 ///
 /// Flutter reports Material icon completions with `detail == "IconData"` and a
@@ -193,6 +221,31 @@ class Example extends StatelessWidget {
             glyph_for_completion("not_an_icon", Some("IconData"), Some(data_ref)),
             glyph("home_outlined")
         );
+    }
+
+    #[test]
+    fn resolves_html_icon_tags_with_variant_classes() {
+        // The exact shape Dart emits in hover/completion documentation.
+        assert_eq!(
+            glyph_for_html_icon("material-icons-outlined md-36", "today"),
+            glyph("today_outlined")
+        );
+        assert_eq!(glyph_for_html_icon("material-icons", "home"), glyph("home"));
+        assert_eq!(
+            glyph_for_html_icon("material-icons-rounded", "home"),
+            glyph("home_rounded")
+        );
+        assert_eq!(
+            glyph_for_html_icon("material-icons-sharp", "home"),
+            glyph("home_sharp")
+        );
+        // Already-suffixed names are not double-suffixed.
+        assert_eq!(
+            glyph_for_html_icon("material-icons-outlined", "home_outlined"),
+            glyph("home_outlined")
+        );
+        assert_eq!(glyph_for_html_icon("material-icons", "not_an_icon"), None);
+        assert_eq!(glyph_for_html_icon("material-icons", "  "), None);
     }
 
     #[test]

@@ -33,9 +33,9 @@ use std::time::Duration;
 use collections::{HashMap, HashSet};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Edges, Entity,
-    FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, Image,
+    FocusHandle, Focusable, FontStyle, FontWeight, Global, GlobalElementId, Hitbox, Hsla, Image,
     ImageFormat, ImageSource, InputHandler, KeyContext, Length, MouseButton, MouseDownEvent,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Stateful,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
     TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
     actions, canvas, img, point, quad, relative, size,
@@ -72,6 +72,70 @@ type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut Ap
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
 /// the reset button), so a scroll container can keep the diagram anchored.
 pub type MermaidZoomCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Optional provider for rendering Material icon HTML in markdown (for
+/// example Dart LSP documentation such as
+/// `<i class="material-icons-outlined md-36">today</i>`).
+///
+/// Language integrations register a provider so these tags render as a glyph
+/// from a bundled icon font instead of showing the raw HTML. Without a
+/// provider, the tags are hidden and the icon name is shown as plain text.
+pub trait MaterialIconProvider {
+    /// Font family to render the icon name/glyph with, for the given class
+    /// attribute value.
+    fn icon_font_family(&self, class_attr: &str) -> Option<SharedString>;
+    /// Glyph character for the icon with the given inner text, if known.
+    fn icon_glyph(&self, class_attr: &str, name: &str) -> Option<char>;
+}
+
+/// Registers the global Material icon provider.
+pub fn set_material_icon_provider(provider: impl MaterialIconProvider + 'static, cx: &mut App) {
+    cx.set_global(GlobalMaterialIconProvider(Arc::new(provider)));
+}
+
+struct GlobalMaterialIconProvider(Arc<dyn MaterialIconProvider>);
+
+impl Global for GlobalMaterialIconProvider {}
+
+fn material_icon_provider(cx: &App) -> Option<Arc<dyn MaterialIconProvider>> {
+    cx.try_global::<GlobalMaterialIconProvider>()
+        .map(|provider| provider.0.clone())
+}
+
+/// Returns the `class` attribute value if `html` is an opening `<i>` tag whose
+/// class mentions Material icons, for example
+/// `<i class="material-icons-outlined md-36">`.
+fn material_icon_class_attr(html: &str) -> Option<String> {
+    let html = html.trim();
+    let rest = html.strip_prefix("<i")?;
+    let first = rest.chars().next()?;
+    if !(first.is_whitespace() || first == '>') {
+        return None;
+    }
+    let class_start = rest.find("class")?;
+    let after = &rest[class_start + "class".len()..];
+    let after = after.trim_start().strip_prefix('=')?.trim_start();
+    let quote = after.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let value_end = after[1..].find(quote)? + 1;
+    let class_attr = &after[1..value_end];
+    if class_attr
+        .split_whitespace()
+        .any(|token| token.starts_with("material-icons"))
+    {
+        Some(class_attr.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_material_icon_close_tag(html: &str) -> bool {
+    let html = html.trim();
+    html.starts_with("</i")
+        && html[3..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_whitespace())
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct BlockQuoteKindColors {
@@ -3501,11 +3565,23 @@ impl Element for MarkdownElement {
                     if let Some(current_code_block_text) = &mut current_code_block_text {
                         current_code_block_text.push_str(text);
                     }
-                    builder.push_highlighted_text(
-                        text,
-                        range.clone(),
-                        parsed_markdown.code_block_highlights.get(&event_index),
-                    );
+                    // Inside a Material icon `<i>` tag, the text is the icon
+                    // name; render the provider's glyph instead when known.
+                    let icon_glyph = builder.material_icon_class.as_ref().and_then(|class_attr| {
+                        material_icon_provider(cx)
+                            .and_then(|provider| provider.icon_glyph(class_attr, text.trim()))
+                    });
+                    match icon_glyph {
+                        Some(glyph) => {
+                            let glyph_text = glyph.to_string();
+                            builder.push_highlighted_text(&glyph_text, range.clone(), None);
+                        }
+                        None => builder.push_highlighted_text(
+                            text,
+                            range.clone(),
+                            parsed_markdown.code_block_highlights.get(&event_index),
+                        ),
+                    }
                 }
                 MarkdownEvent::SubstitutedText(text) => {
                     if let Some(current_code_block_text) = &mut current_code_block_text {
@@ -3544,6 +3620,30 @@ impl Element for MarkdownElement {
                 }
                 MarkdownEvent::InlineHtml => {
                     let html = &parsed_markdown.source[range.clone()];
+                    // Material icon tags (Dart LSP docs): hide the tag itself
+                    // and style the inner icon name/glyph with the icon font.
+                    if let Some(class_attr) = material_icon_class_attr(html) {
+                        builder.material_icon_style_pushed = false;
+                        if let Some(provider) = material_icon_provider(cx) {
+                            if let Some(font_family) = provider.icon_font_family(&class_attr) {
+                                builder.push_text_style(TextStyleRefinement {
+                                    font_family: Some(font_family),
+                                    ..Default::default()
+                                });
+                                builder.material_icon_style_pushed = true;
+                            }
+                        }
+                        builder.material_icon_class = Some(class_attr);
+                        continue;
+                    }
+                    if is_material_icon_close_tag(html) && builder.material_icon_class.is_some() {
+                        builder.material_icon_class = None;
+                        if builder.material_icon_style_pushed {
+                            builder.pop_text_style();
+                            builder.material_icon_style_pushed = false;
+                        }
+                        continue;
+                    }
                     if let Some(code) = html
                         .strip_prefix("<code>")
                         .and_then(|html| html.strip_suffix("</code>"))
@@ -4004,6 +4104,11 @@ struct MarkdownElementBuilder {
     /// The source offset of the first rendered block, whose top margin is removed.
     first_block_start: usize,
     html_comment: bool,
+    /// Class attribute of an enclosing Material icon `<i>` tag, if any.
+    material_icon_class: Option<String>,
+    /// Whether a Material icon font style is currently pushed for the
+    /// enclosing `<i>` tag, so it can be popped on the closing tag.
+    material_icon_style_pushed: bool,
     rendered_footnote_separator: bool,
     base_text_style: TextStyle,
     text_style_stack: Vec<TextStyleRefinement>,
@@ -4125,6 +4230,8 @@ impl MarkdownElementBuilder {
             current_source_index: 0,
             first_block_start,
             html_comment: false,
+            material_icon_class: None,
+            material_icon_style_pushed: false,
             rendered_footnote_separator: false,
             base_text_style,
             text_style_stack: Vec::new(),
@@ -5557,6 +5664,24 @@ mod tests {
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn test_material_icon_tag_detection() {
+        assert_eq!(
+            material_icon_class_attr(r#"<i class="material-icons-outlined md-36">"#),
+            Some("material-icons-outlined md-36".to_string())
+        );
+        assert_eq!(
+            material_icon_class_attr("<i class='material-icons'>"),
+            Some("material-icons".to_string())
+        );
+        assert_eq!(material_icon_class_attr("<i>"), None);
+        assert_eq!(material_icon_class_attr(r#"<i class="other">"#), None);
+        assert_eq!(material_icon_class_attr("<italic>"), None);
+        assert!(is_material_icon_close_tag("</i>"));
+        assert!(is_material_icon_close_tag("</i >"));
+        assert!(!is_material_icon_close_tag("<i>"));
+    }
 
     #[gpui::test]
     fn test_deferred_parsing_preserves_updates_and_autoscroll(cx: &mut TestAppContext) {

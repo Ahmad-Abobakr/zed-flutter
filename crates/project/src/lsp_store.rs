@@ -9089,7 +9089,7 @@ impl LspStore {
             CompletionDocumentation::Undocumented
         } else if response.documentation_is_markdown {
             CompletionDocumentation::MultiLineMarkdown(
-                strip_material_icon_html(&response.documentation, true).into(),
+                normalize_material_icon_markdown(&response.documentation).into(),
             )
         } else {
             let cleaned = strip_material_icon_html(&response.documentation, false);
@@ -12979,7 +12979,12 @@ impl LspStore {
 
             Some(lsp::Documentation::MarkupContent(lsp::MarkupContent { kind, value })) => {
                 documentation_is_markdown = kind == lsp::MarkupKind::Markdown;
-                strip_material_icon_html(&value, documentation_is_markdown)
+                if documentation_is_markdown {
+                    // Preserve Material icon tags for the markdown renderer.
+                    normalize_material_icon_markdown(&value)
+                } else {
+                    strip_material_icon_html(&value, false)
+                }
             }
 
             _ => String::new(),
@@ -17544,8 +17549,13 @@ pub(crate) fn strip_material_icon_html(text: &str, is_markdown: bool) -> String 
             icon_name.to_string()
         }
     });
-    replaced
-        .replace("&#x2014;", "—")
+    normalize_material_icon_markdown(&replaced)
+}
+
+/// Normalize entities in markdown documentation while preserving Material
+/// icon `<i>` tags, so the markdown renderer can draw them as glyphs.
+pub(crate) fn normalize_material_icon_markdown(text: &str) -> String {
+    text.replace("&#x2014;", "—")
         .replace("&#8212;", "—")
         .replace("&mdash;", "—")
         .replace("&#x2013;", "–")
@@ -17575,7 +17585,8 @@ impl From<lsp::Documentation> for CompletionDocumentation {
                 }
 
                 lsp::MarkupKind::Markdown => {
-                    let value = strip_material_icon_html(&value, true);
+                    // Preserve Material icon tags for the markdown renderer.
+                    let value = normalize_material_icon_markdown(&value);
                     CompletionDocumentation::MultiLineMarkdown(value.into())
                 }
             },
@@ -17585,7 +17596,7 @@ impl From<lsp::Documentation> for CompletionDocumentation {
 
 #[cfg(test)]
 mod material_icon_doc_tests {
-    use super::strip_material_icon_html;
+    use super::{normalize_material_icon_markdown, strip_material_icon_html};
 
     #[test]
     fn strips_material_icon_html_from_completion_docs() {
@@ -17607,6 +17618,15 @@ mod material_icon_doc_tests {
 
         let plain = "Creates a widget with the given child.";
         assert_eq!(strip_material_icon_html(plain, true), plain);
+    }
+
+    #[test]
+    fn preserves_material_icon_html_in_markdown_docs() {
+        let entity = r#"<i class="material-icons-outlined md-36">today</i> &#x2014; material icon named "today" (outlined)."#;
+        assert_eq!(
+            normalize_material_icon_markdown(entity),
+            r#"<i class="material-icons-outlined md-36">today</i> — material icon named "today" (outlined)."#
+        );
     }
 }
 

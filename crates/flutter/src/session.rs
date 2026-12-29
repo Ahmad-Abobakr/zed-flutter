@@ -1145,6 +1145,11 @@ impl FlutterSession {
         self.process.is_some()
     }
 
+    /// PID of the hosted `flutter run` child process, if still tracked.
+    pub fn pid(&self) -> Option<u32> {
+        self.process.as_ref().and_then(|process| process.pid())
+    }
+
     /// Feed one background-process event into the state machine and queue the
     /// resulting session events.
     fn process_event(&mut self, event: ProcessEvent) {

@@ -8,7 +8,7 @@ use multi_buffer::{Event as MultiBufferEvent, MultiBuffer, MultiBufferOffset};
 use project::{Completion, InlayId};
 
 use crate::material_icons::{
-    MATERIAL_ICONS_FONT_FAMILY, find_icon_references, glyph_for_completion,
+    MATERIAL_ICONS_FONT_FAMILY, find_icon_references, glyph_for_completion, glyph_for_html_icon,
 };
 
 struct FlutterIconInlayAddon {
@@ -49,8 +49,21 @@ impl editor::CompletionIconProvider for FlutterCompletionIconProvider {
     }
 }
 
+struct FlutterMaterialIconProvider;
+
+impl markdown::MaterialIconProvider for FlutterMaterialIconProvider {
+    fn icon_font_family(&self, _class_attr: &str) -> Option<gpui::SharedString> {
+        Some(MATERIAL_ICONS_FONT_FAMILY.into())
+    }
+
+    fn icon_glyph(&self, class_attr: &str, name: &str) -> Option<char> {
+        glyph_for_html_icon(class_attr, name)
+    }
+}
+
 pub fn init(cx: &mut App) {
     set_completion_icon_provider(FlutterCompletionIconProvider, cx);
+    markdown::set_material_icon_provider(FlutterMaterialIconProvider, cx);
 
     cx.observe_new(|editor: &mut Editor, _window, cx| {
         if !editor.mode().is_full() {

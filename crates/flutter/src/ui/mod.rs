@@ -4,6 +4,7 @@
 //! this module connects them to a workspace panel, status item and actions.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -11,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, Render,
-    SharedString, Task, WeakEntity, Window, actions, prelude::*,
+    ScrollHandle, SharedString, Task, WeakEntity, Window, actions, prelude::*,
+};
+use task::{
+    HideStrategy, RevealStrategy, RevealTarget, SaveStrategy, Shell, SpawnInTerminal, TaskId,
 };
 use ui::{
     Button, ButtonCommon, Clickable, Divider, DividerColor, IconButton, IconName, Label, LabelSize,
@@ -24,13 +28,14 @@ mod icons;
 
 use crate::devices::{Device, parse_devices, select_device};
 use crate::devtools::devtools_from_vm_service;
-use crate::diagnostics::run_doctor;
+use crate::diagnostics::doctor_command;
 use crate::inspector::{
     CreationLocation, InspectorNode, InspectorToggle, extensions, object_group_params,
     parse_widget_tree, selection_by_id_params,
 };
+use crate::process::CommandSpec;
 use crate::project::FlutterProject;
-use crate::pub_actions::{PubAction, run_pub_action};
+use crate::pub_actions::{PubAction, pub_command};
 use crate::reload::{ReloadKind, is_reload_relevant_path};
 use crate::sdk::{FlutterSdk, FlutterVersion, query_version, resolve};
 use crate::session::{
@@ -166,6 +171,14 @@ struct UiState {
     logs: VecDeque<SharedString>,
     worker: Option<mpsc::Sender<WorkerCommand>>,
     command_busy: bool,
+    /// When set, every log line is also appended to this file so a terminal
+    /// tab can tail it live (see `FlutterPanel::run`).
+    log_mirror_path: Option<PathBuf>,
+    /// PID of the hosted `flutter run --machine` process, when running.
+    worker_pid: Option<u32>,
+    /// A `flutter run` process for this project was started outside the
+    /// panel (for example in a terminal tab).
+    external_run: bool,
 }
 
 type SharedState = Arc<Mutex<UiState>>;
@@ -180,10 +193,50 @@ enum WorkerCommand {
 }
 
 fn push_log(state: &mut UiState, message: impl Into<SharedString>) {
-    state.logs.push_back(message.into());
-    while state.logs.len() > MAX_LOG_LINES {
-        state.logs.pop_front();
+    let message = crate::logs::strip_ansi(&message.into().to_string());
+    let mirror_path = state.log_mirror_path.clone();
+    let mut pushed_any = false;
+    for line in message.lines() {
+        state.logs.push_back(line.to_owned().into());
+        pushed_any = true;
+        while state.logs.len() > MAX_LOG_LINES {
+            state.logs.pop_front();
+        }
     }
+    if !pushed_any {
+        state.logs.push_back(String::new().into());
+    }
+    if let Some(path) = mirror_path {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{message}");
+        }
+    }
+}
+
+/// File used to mirror hosted `flutter run` output into a terminal tab
+/// (`tail -f`), so build progress and errors are visible live.
+fn mirror_log_path(project_root: &Path) -> PathBuf {
+    let name = project_root
+        .file_name()
+        .map(|name| {
+            name.to_string_lossy()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "project".to_string());
+    std::env::temp_dir().join(format!("zed-flutter-{name}-{}.log", std::process::id()))
 }
 
 fn snapshot_state(shared: &SharedState) -> UiState {
@@ -325,6 +378,8 @@ pub struct FlutterPanel {
     workspace: WeakEntity<Workspace>,
     dock_position: DockPosition,
     state: SharedState,
+    output_scroll: ScrollHandle,
+    last_output_log_len: usize,
     _poll_task: Option<Task<()>>,
 }
 
@@ -339,9 +394,23 @@ impl FlutterPanel {
             workspace: workspace_handle,
             dock_position,
             state: state.clone(),
+            output_scroll: ScrollHandle::new(),
+            last_output_log_len: 0,
             _poll_task: None,
         });
         let current = snapshot_state(&state);
+        let mut watcher_roots = Vec::new();
+        if let Some(root) = current.root.clone() {
+            watcher_roots.push(root);
+        }
+        if let Some(project) = current.project.as_ref()
+            && !watcher_roots.contains(&project.root)
+        {
+            watcher_roots.push(project.root.clone());
+        }
+        if !watcher_roots.is_empty() {
+            start_external_run_watcher(state.clone(), watcher_roots);
+        }
         if let (Some(sdk), Some(root)) = (current.sdk, current.root) {
             start_device_refresh(state, sdk, root);
         } else if let Ok(mut state) = state.lock() {
@@ -376,7 +445,85 @@ impl FlutterPanel {
         cx.notify();
     }
 
-    fn run(&mut self, cx: &mut Context<Self>) {
+    /// Runs `spec` in a terminal panel tab (replacing any previous tab with
+    /// the same label) and reports completion into the panel output.
+    fn spawn_terminal_command(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        spec: CommandSpec,
+        label: &str,
+        task_id: &str,
+        on_complete: impl FnOnce(bool, &SharedState) + Send + 'static,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            push_log_locked(
+                &self.state,
+                format!("{label}: terminal panel is unavailable."),
+            );
+            on_complete(false, &self.state);
+            return;
+        };
+
+        let spawn = SpawnInTerminal {
+            id: TaskId(task_id.to_string()),
+            full_label: label.to_string(),
+            label: label.to_string(),
+            command: Some(spec.program.to_string_lossy().into_owned()),
+            args: spec.args.clone(),
+            command_label: spec.display_command(),
+            cwd: spec.cwd.clone(),
+            env: spec.env.iter().cloned().collect(),
+            use_new_terminal: false,
+            allow_concurrent_runs: true,
+            reveal: RevealStrategy::Always,
+            reveal_target: RevealTarget::Dock,
+            hide: HideStrategy::Never,
+            shell: Shell::System,
+            show_summary: true,
+            show_command: true,
+            show_rerun: true,
+            save: SaveStrategy::None,
+        };
+        let shared = self.state.clone();
+        let label = label.to_string();
+        let task_status = workspace.update(cx, |workspace, cx| {
+            workspace.spawn_in_terminal(spawn, window, cx)
+        });
+        cx.background_spawn(async move {
+            let success = match task_status.await {
+                Some(Ok(status)) if status.success() => {
+                    push_log_locked(&shared, format!("{label} finished successfully."));
+                    true
+                }
+                Some(Ok(status)) => {
+                    push_log_locked(
+                        &shared,
+                        format!("{label} failed with exit code {:?}.", status.code()),
+                    );
+                    false
+                }
+                Some(Err(error)) => {
+                    push_log_locked(
+                        &shared,
+                        format!("{label} failed to run in terminal: {error}"),
+                    );
+                    false
+                }
+                None => {
+                    push_log_locked(
+                        &shared,
+                        format!("{label} was cancelled (terminal unavailable?)."),
+                    );
+                    false
+                }
+            };
+            on_complete(success, &shared);
+        })
+        .detach();
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = snapshot_state(&self.state);
         if snapshot.worker.is_some() {
             push_log_locked(&self.state, "Flutter app is already starting or running.");
@@ -415,16 +562,45 @@ impl FlutterPanel {
         spec.start_paused = settings.start_paused;
         spec.extra_args = settings.run_args.clone();
 
+        // Mirror hosted-session output into a file and open it in a
+        // terminal tab (tail -f) so build progress, app logs, and errors
+        // are visible live, like VS Code's Flutter debug console. The
+        // hidden --machine session still drives reload/inspector.
+        let mirror_path = mirror_log_path(&root);
+        let _ = std::fs::write(&mirror_path, "");
+
         let (sender, receiver) = mpsc::channel();
         if let Ok(mut state) = self.state.lock() {
             state.worker = Some(sender);
             state.snapshot = None;
             state.inspector = None;
+            state.log_mirror_path = Some(mirror_path.clone());
+            state.external_run = false;
             push_log(
                 &mut state,
                 format!("Starting Flutter on {}…", device.label()),
             );
+            push_log(
+                &mut state,
+                format!("$ {}", spec.command_spec().display_command()),
+            );
         }
+        let tail_spec = CommandSpec::new("tail")
+            .args(["-n", "+1", "-f"])
+            .arg(mirror_path.to_string_lossy().into_owned())
+            .cwd(root.clone());
+        self.spawn_terminal_command(
+            window,
+            cx,
+            tail_spec,
+            "Flutter: Run output",
+            "flutter-run-output",
+            |_, _| {},
+        );
+        push_log_locked(
+            &self.state,
+            "Opening terminal output tab (live tail of the Flutter run).",
+        );
         cx.notify();
         let shared = self.state.clone();
         thread::Builder::new()
@@ -640,7 +816,7 @@ impl FlutterPanel {
         cx.notify();
     }
 
-    fn run_pub(&mut self, action: PubAction, cx: &mut Context<Self>) {
+    fn run_pub(&mut self, action: PubAction, window: &mut Window, cx: &mut Context<Self>) {
         let state = snapshot_state(&self.state);
         let (Some(root), Some(sdk)) = (state.root, state.sdk) else {
             push_log_locked(&self.state, "Flutter SDK or project root is unavailable.");
@@ -656,43 +832,32 @@ impl FlutterPanel {
             state.command_busy = true;
             push_log(
                 &mut state,
-                format!("Running flutter pub {}…", action.subcommand()),
+                format!("Running flutter pub {} in terminal…", action.subcommand()),
             );
         }
+        let spec = pub_command(&sdk, action, &root, &[]);
+        let label = format!("Flutter pub {}", action.subcommand());
+        let task_id = format!("flutter-pub-{}", action.subcommand());
+        let project_root = root.clone();
+        self.spawn_terminal_command(
+            window,
+            cx,
+            spec,
+            &label,
+            &task_id,
+            move |success, shared| {
+                if let Ok(mut state) = shared.lock() {
+                    if success && action == PubAction::Get {
+                        state.project = FlutterProject::detect(&project_root).ok().flatten();
+                    }
+                    state.command_busy = false;
+                }
+            },
+        );
         cx.notify();
-        let shared = self.state.clone();
-        thread::Builder::new()
-            .name("zed-flutter-pub".into())
-            .spawn(move || match run_pub_action(&sdk, action, &root, &[]) {
-                Ok(result) => {
-                    if let Ok(mut state) = shared.lock() {
-                        let success = result.success();
-                        push_log(&mut state, result.summary());
-                        let output = if result.output.stdout.trim().is_empty() {
-                            result.output.stderr.clone()
-                        } else {
-                            result.output.stdout.clone()
-                        };
-                        for line in output.lines() {
-                            push_log(&mut state, line.to_owned());
-                        }
-                        if success && action == PubAction::Get {
-                            state.project = FlutterProject::detect(&root).ok().flatten();
-                        }
-                        state.command_busy = false;
-                    }
-                }
-                Err(error) => {
-                    if let Ok(mut state) = shared.lock() {
-                        push_log(&mut state, format!("Flutter pub command failed: {error}"));
-                        state.command_busy = false;
-                    }
-                }
-            })
-            .ok();
     }
 
-    fn doctor(&mut self, cx: &mut Context<Self>) {
+    fn doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = snapshot_state(&self.state);
         let (Some(root), Some(sdk)) = (state.root, state.sdk) else {
             push_log_locked(&self.state, "Flutter SDK or project root is unavailable.");
@@ -706,30 +871,22 @@ impl FlutterPanel {
                 return;
             }
             state.command_busy = true;
-            push_log(&mut state, "Running flutter doctor -v…");
+            push_log(&mut state, "Running flutter doctor -v in terminal…");
         }
+        let spec = doctor_command(&sdk, Some(&root));
+        self.spawn_terminal_command(
+            window,
+            cx,
+            spec,
+            "Flutter Doctor",
+            "flutter-doctor",
+            |_, shared| {
+                if let Ok(mut state) = shared.lock() {
+                    state.command_busy = false;
+                }
+            },
+        );
         cx.notify();
-        let shared = self.state.clone();
-        thread::Builder::new()
-            .name("zed-flutter-doctor".into())
-            .spawn(move || match run_doctor(&sdk, Some(&root)) {
-                Ok(report) => {
-                    if let Ok(mut state) = shared.lock() {
-                        push_log(&mut state, report.summary());
-                        for section in report.sections {
-                            push_log(&mut state, section.display());
-                        }
-                        state.command_busy = false;
-                    }
-                }
-                Err(error) => {
-                    if let Ok(mut state) = shared.lock() {
-                        push_log(&mut state, format!("flutter doctor failed: {error}"));
-                        state.command_busy = false;
-                    }
-                }
-            })
-            .ok();
     }
 
     /// Called by the workspace buffer-save watcher registered in `zed.rs`.
@@ -770,6 +927,20 @@ impl FlutterPanel {
                 if panel
                     .update_in(cx, |panel, window, cx| {
                         panel.apply_pending_source_jump(window, cx);
+                        // Keep the latest output visible instead of leaving
+                        // the scroll position at the first log lines.
+                        let log_len = panel
+                            .state
+                            .lock()
+                            .map(|state| state.logs.len())
+                            .unwrap_or(0);
+                        if log_len != panel.last_output_log_len {
+                            panel.last_output_log_len = log_len;
+                            if log_len > 0 {
+                                // Child 0 is the "Flutter Output" header.
+                                panel.output_scroll.scroll_to_item(log_len);
+                            }
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -788,6 +959,105 @@ fn push_log_locked(shared: &SharedState, message: impl Into<SharedString>) {
     if let Ok(mut state) = shared.lock() {
         push_log(&mut state, message);
     }
+}
+
+/// Detects a `flutter run` for this project started outside the panel
+/// (for example in a terminal tab) and reflects it in the panel status.
+/// Reload/inspector still require a panel-started run, because only the
+/// hosted session owns the daemon protocol connection.
+#[cfg(target_os = "linux")]
+fn start_external_run_watcher(shared: SharedState, roots: Vec<PathBuf>) {
+    let weak = Arc::downgrade(&shared);
+    thread::Builder::new()
+        .name("zed-flutter-external-run".into())
+        .spawn(move || {
+            let mut detected = false;
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                let Some(shared) = weak.upgrade() else {
+                    break;
+                };
+                let (worker_pid, has_worker) = shared
+                    .lock()
+                    .map(|state| (state.worker_pid, state.worker.is_some()))
+                    .unwrap_or((None, false));
+                if has_worker {
+                    detected = false;
+                    continue;
+                }
+                let now_external = roots
+                    .iter()
+                    .any(|root| external_flutter_run_pid(root, worker_pid).is_some());
+                if now_external == detected {
+                    continue;
+                }
+                detected = now_external;
+                if let Ok(mut state) = shared.lock()
+                    && state.worker.is_none()
+                {
+                    state.external_run = detected;
+                    if detected {
+                        push_log(
+                            &mut state,
+                            "Detected a flutter run started outside the panel; \
+                             its output is in that terminal (reload/inspector \
+                             need a panel-started run).",
+                        );
+                    } else {
+                        push_log(&mut state, "External flutter run stopped.");
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_external_run_watcher(_shared: SharedState, _roots: Vec<PathBuf>) {}
+
+#[cfg(target_os = "linux")]
+fn external_flutter_run_pid(project_root: &Path, exclude_pid: Option<u32>) -> Option<u32> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if Some(pid) == exclude_pid || pid == std::process::id() {
+            continue;
+        }
+        let base = entry.path();
+        let Ok(cmdline) = std::fs::read(base.join("cmdline")) else {
+            continue;
+        };
+        if cmdline.is_empty() {
+            continue;
+        }
+        let args: Vec<String> = cmdline
+            .split(|byte| *byte == 0)
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect();
+        let Some(program) = args.first() else {
+            continue;
+        };
+        let program_name = Path::new(program)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // The flutter shell wrapper execs Dart running flutter_tools, so
+        // match both shapes.
+        let is_flutter_tool = program_name == "flutter"
+            || (program_name.starts_with("dart")
+                && args.iter().any(|arg| arg.contains("flutter_tools")));
+        if !is_flutter_tool || !args.iter().any(|arg| arg == "run") {
+            continue;
+        }
+        if let Ok(cwd) = std::fs::read_link(base.join("cwd"))
+            && cwd == project_root
+        {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 fn run_session(
@@ -809,6 +1079,7 @@ fn run_session(
     };
     if let Ok(mut state) = shared.lock() {
         state.snapshot = Some(session.snapshot());
+        state.worker_pid = session.pid();
         push_log(
             &mut state,
             "Flutter run process started; waiting for app startup…",
@@ -1044,6 +1315,14 @@ fn run_session(
                         format!("Flutter process exited (code {code:?}, success={success})."),
                     );
                 }
+                SessionEvent::DebugPort { port, ws_uri, .. } => {
+                    push_log_locked(&shared, format!("VM service on port {port:?}: {ws_uri}"));
+                }
+                SessionEvent::PhaseChanged(
+                    phase @ (SessionPhase::Failed { .. } | SessionPhase::Disconnected { .. }),
+                ) => {
+                    push_log_locked(&shared, format!("Flutter session {}", phase.label()));
+                }
                 SessionEvent::Daemon(event) => {
                     if let Some(entry) = session.log_entry(event) {
                         push_log_locked(&shared, entry.message);
@@ -1068,6 +1347,8 @@ fn run_session(
     if let Ok(mut state) = shared.lock() {
         state.snapshot = Some(session.snapshot());
         state.worker = None;
+        state.worker_pid = None;
+        state.log_mirror_path = None;
     }
 }
 
@@ -1159,6 +1440,8 @@ impl Render for FlutterPanel {
             .unwrap_or_else(|| {
                 if running {
                     "Starting".into()
+                } else if state.external_run {
+                    "Running (started outside panel)".into()
                 } else {
                     "Not running".into()
                 }
@@ -1328,6 +1611,7 @@ impl Render for FlutterPanel {
             .id("flutter-output")
             .min_w_0()
             .overflow_y_scroll()
+            .track_scroll(&self.output_scroll)
             .p_2()
             .gap_1()
             .when(is_bottom_dock, |this| {
@@ -1376,31 +1660,33 @@ impl Render for FlutterPanel {
                             Button::new("flutter-pub-get", "Pub Get")
                                 .label_size(LabelSize::Small)
                                 .disabled(state.command_busy)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.run_pub(PubAction::Get, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_pub(PubAction::Get, window, cx)
+                                })),
                         )
                         .child(
                             Button::new("flutter-pub-upgrade", "Upgrade")
                                 .label_size(LabelSize::Small)
                                 .disabled(state.command_busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_pub(PubAction::Upgrade, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_pub(PubAction::Upgrade, window, cx)
                                 })),
                         )
                         .child(
                             Button::new("flutter-pub-outdated", "Outdated")
                                 .label_size(LabelSize::Small)
                                 .disabled(state.command_busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_pub(PubAction::Outdated, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_pub(PubAction::Outdated, window, cx)
                                 })),
                         )
                         .child(
                             Button::new("flutter-doctor", "Doctor")
                                 .label_size(LabelSize::Small)
                                 .disabled(state.command_busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.doctor(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.doctor(window, cx)),
+                                ),
                         ),
                 )
                 .child(Divider::horizontal().color(DividerColor::Border))
@@ -1425,7 +1711,7 @@ impl Render for FlutterPanel {
                         Button::new("flutter-run", "Run")
                             .start_icon(ui::Icon::new(IconName::PlayFilled))
                             .disabled(running)
-                            .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
                     )
                     .child(
                         Button::new("flutter-hot-reload", "Reload")
@@ -1617,7 +1903,9 @@ pub fn init(cx: &mut App) {
         workspace
             .register_action(|workspace, _: &Run, _, cx| {
                 if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
-                    panel.update(cx, |panel, cx| panel.run(cx));
+                    let _ = panel
+                        .downgrade()
+                        .update_in(cx, |panel, window, cx| panel.run(window, cx));
                 }
             })
             .register_action(|workspace, _: &ToggleInspector, window, cx| {
@@ -1645,22 +1933,30 @@ pub fn init(cx: &mut App) {
             })
             .register_action(|workspace, _: &PubGet, _, cx| {
                 if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
-                    panel.update(cx, |panel, cx| panel.run_pub(PubAction::Get, cx));
+                    let _ = panel.downgrade().update_in(cx, |panel, window, cx| {
+                        panel.run_pub(PubAction::Get, window, cx)
+                    });
                 }
             })
             .register_action(|workspace, _: &PubUpgrade, _, cx| {
                 if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
-                    panel.update(cx, |panel, cx| panel.run_pub(PubAction::Upgrade, cx));
+                    let _ = panel.downgrade().update_in(cx, |panel, window, cx| {
+                        panel.run_pub(PubAction::Upgrade, window, cx)
+                    });
                 }
             })
             .register_action(|workspace, _: &PubOutdated, _, cx| {
                 if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
-                    panel.update(cx, |panel, cx| panel.run_pub(PubAction::Outdated, cx));
+                    let _ = panel.downgrade().update_in(cx, |panel, window, cx| {
+                        panel.run_pub(PubAction::Outdated, window, cx)
+                    });
                 }
             })
             .register_action(|workspace, _: &Doctor, _, cx| {
                 if let Some(panel) = workspace.panel::<FlutterPanel>(cx) {
-                    panel.update(cx, |panel, cx| panel.doctor(cx));
+                    let _ = panel
+                        .downgrade()
+                        .update_in(cx, |panel, window, cx| panel.doctor(window, cx));
                 }
             });
     })

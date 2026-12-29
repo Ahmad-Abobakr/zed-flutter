@@ -15,19 +15,30 @@ doctest = false
 [features]
 default = []
 # GPUI panel, status-bar item, commands and workspace hooks.
-ui = ["dep:editor", "dep:gpui", "dep:multi_buffer", "dep:project", "dep:ui", "dep:workspace"]
+ui = [
+    "dep:editor",
+    "dep:gpui",
+    "dep:markdown",
+    "dep:multi_buffer",
+    "dep:project",
+    "dep:task",
+    "dep:ui",
+    "dep:workspace",
+]
 
 [dependencies]
 anyhow.workspace = true
 editor = { workspace = true, optional = true }
 gpui = { workspace = true, optional = true }
 log.workspace = true
+markdown = { workspace = true, optional = true }
 multi_buffer = { workspace = true, optional = true }
 project = { workspace = true, optional = true }
 regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true
+task = { workspace = true, optional = true }
 thiserror.workspace = true
 ui = { workspace = true, optional = true }
 url.workspace = true
