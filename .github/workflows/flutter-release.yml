@@ -33,21 +33,35 @@ jobs:
     timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: 0
-      # Was 2: halved the compile throughput of a 4-vCPU runner for no
-      # measured memory benefit. Note Swatinem includes this in its key.
       CARGO_BUILD_JOBS: 4
       # sccache (GitHub cache backend) caches rustc outputs by input content,
       # which survives fresh checkouts where cargo fingerprints go dirty.
+      # Measured on the first warm run (53002474925): 50% Rust hit rate even
+      # though that run also populated the cache; steady-state runs should
+      # hit nearly everything that hasn't changed.
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
+      # package-deb ships only zed.app (editor + cli); remote_server is not
+      # in the .deb at all, so don't build it in any variant.
+      ZED_SKIP_REMOTE_SERVER: "1"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache Rust dependencies/build artifacts
-        uses: Swatinem/rust-cache@v2
+      # Registry/git/bin only - deliberately NOT the target dir. Target-dir
+      # caching (Swatinem) proved unreliable here: its key hashes env vars
+      # like CARGO_BUILD_JOBS (one change invalidated everything) and its
+      # multi-GB entries competed for the 10GB cache quota with sccache,
+      # causing evictions. sccache carries compiled artifacts instead.
+      - name: Cache cargo registry/git/bin (sources only, no target)
+        uses: actions/cache@v4
         with:
-          shared-key: flutter-deb-linux
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+          key: cargo-registry-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-linux-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -57,13 +71,6 @@ jobs:
 
       - name: Test .deb packaging logic
         run: ./script/test-package-deb
-
-      # script/package-deb ships only zed.app (editor + cli); the musl
-      # remote_server bundle-linux builds by default is not in the .deb.
-      # Point it at the host target so it reuses main-build artifacts
-      # instead of a separate ~20min musl compile.
-      - name: Use host target for remote_server (not shipped in .deb)
-        run: echo "REMOTE_SERVER_TARGET=$(rustc -vV | awk '/^host:/{print $2}')" >> "$GITHUB_ENV"
 
       - name: Build Linux release bundle
         run: ./script/bundle-linux --skip-sentry
