@@ -7,9 +7,9 @@ on:
         description: "Optional tag to publish as a GitHub prerelease (e.g. flutter-v0.1.0)"
         required: false
         default: ""
-  push:
-    tags:
-      - "flutter-v*"
+  # NOTE: tag pushes (flutter-v*) are handled by flutter-release.yml, which
+  # builds .deb + Windows setup together and publishes one Release.
+  # This workflow remains for manual .deb-only artifact builds.
 
 permissions:
   contents: write

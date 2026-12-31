@@ -1,0 +1,158 @@
+name: Zed Flutter Release
+
+# One tag -> one GitHub Release containing BOTH the Linux .deb and the
+# Windows x86_64 setup .exe. The two builds run in parallel; the publish job
+# waits for both, so a Release is only created once both assets exist.
+#
+#   git tag flutter-v0.1.0 && git push origin flutter-v0.1.0
+#
+# Or run manually (workflow_dispatch) with an optional release_tag input;
+# without a tag/input it only uploads workflow artifacts (no Release).
+
+on:
+  push:
+    tags:
+      - "flutter-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag to publish as a GitHub Release (e.g. flutter-v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flutter-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies/build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: flutter-deb-linux
+          cache-on-failure: true
+
+      - name: Install Linux dependencies
+        run: ./script/linux
+
+      - name: Test .deb packaging logic
+        run: ./script/test-package-deb
+
+      - name: Build Linux release bundle
+        run: ./script/bundle-linux --skip-sentry
+
+      - name: Build Debian package
+        run: |
+          ./script/package-deb \
+            --archive "target/release/zed-linux-$(uname -m).tar.gz" \
+            --output dist
+          ls -lh dist/*.deb
+
+      - name: Inspect Debian package
+        run: |
+          deb=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
+          dpkg-deb -I "$deb" | head -n 20
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-flutter-deb-ubuntu-24.04-amd64
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  build-windows:
+    # GitHub-hosted Windows 2022 image: ships VS2022 + Inno Setup 6 (ISCC),
+    # which script/bundle-windows.ps1 relies on. x86_64 only for now
+    # (aarch64 can be added as a second job later).
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies/build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: flutter-release-windows-x86_64
+          cache-on-failure: true
+
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: script/bundle-windows.ps1 -Architecture x86_64
+
+      - name: Prepare renamed setup asset
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/Zed-x86_64.exe dist/zed-flutter-windows-x86_64-setup.exe
+          Get-Item dist/zed-flutter-windows-x86_64-setup.exe | Select-Object Name, Length
+
+      - name: Upload Windows setup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-flutter-windows-x86_64-setup
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    needs: [build-deb, build-windows]
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect release assets + checksums
+        run: |
+          mkdir -p release-assets
+          find artifacts -name '*.deb' -exec cp {} release-assets/ \;
+          find artifacts -name 'zed-flutter-windows-x86_64-setup.exe' -exec cp {} release-assets/ \;
+          ls -lh release-assets/
+          test -n "$(ls release-assets/*.deb 2>/dev/null)"
+          test -f release-assets/zed-flutter-windows-x86_64-setup.exe
+          cd release-assets && sha256sum *.deb *.exe > SHA256SUMS && cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        run: |
+          tag="${INPUT_RELEASE_TAG:-$GITHUB_REF_NAME}"
+          cat > release-notes.md <<EOF
+          ## Zed Flutter $tag
+
+          Unofficial **experimental** Flutter fork of Zed (based on upstream Zed 1.33.x), built from commit $GITHUB_SHA.
+
+          ### Assets
+          - **Linux (.deb, amd64):** \`sudo dpkg -i zed-flutter_*.deb\` — installs \`/usr/bin/zed\` (self-contained app under \`/usr/lib/zed-flutter/\`)
+          - **Windows (x86_64 setup .exe):** Inno Setup installer. **Unsigned** — Windows SmartScreen may warn; choose *More info → Run anyway*.
+
+          Verify downloads with \`sha256sum -c SHA256SUMS\`.
+
+          > Alpha software, provided as-is. The Windows build is not code-signed.
+          EOF
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Zed Flutter $tag" \
+              --notes-file release-notes.md
+          fi
+          gh release upload "$tag" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber

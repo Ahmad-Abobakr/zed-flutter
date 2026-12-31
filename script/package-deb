@@ -4,7 +4,7 @@
 # Debian package for the Flutter fork.
 #
 # The package installs a self-contained zed.app under /usr/lib/zed-flutter and
-# a /usr/bin/zed-flutter launcher. When installed with sudo by a user that
+# a /usr/bin/zed launcher. When installed with sudo by a user that
 # already has a local Zed installation at ~/.local/zed.app, postinst replaces
 # that directory with a symlink to the packaged app. Subsequent package
 # upgrades then update the local installation automatically.
@@ -127,7 +127,7 @@ chmod 755 \
     "$pkg_root/usr/lib/zed-flutter/zed.app/bin/zed" \
     "$pkg_root/usr/lib/zed-flutter/zed.app/libexec/zed-editor"
 
-ln -s ../lib/zed-flutter/zed.app/bin/zed "$pkg_root/usr/bin/zed-flutter"
+ln -s ../lib/zed-flutter/zed.app/bin/zed "$pkg_root/usr/bin/zed"
 
 for size in 512x512 1024x1024; do
     icon="$pkg_root/usr/lib/zed-flutter/zed.app/share/icons/hicolor/$size/apps/zed.png"
@@ -137,14 +137,16 @@ for size in 512x512 1024x1024; do
 done
 
 DO_STARTUP_NOTIFY=true \
-APP_CLI="/usr/bin/zed-flutter" \
+APP_CLI="/usr/bin/zed" \
 APP_ICON="zed" \
 APP_ARGS="%U" \
-APP_NAME="Zed Flutter" \
-APP_ID="dev.zed.Zed-flutter" \
+APP_NAME="Zed" \
+APP_ID="dev.zed.Zed" \
     envsubst < crates/zed/resources/zed.desktop.in \
-    > "$pkg_root/usr/share/applications/dev.zed.Zed-flutter.desktop"
-chmod 644 "$pkg_root/usr/share/applications/dev.zed.Zed-flutter.desktop"
+    > "$pkg_root/usr/share/applications/dev.zed.Zed.desktop"
+sed -i '/^StartupNotify=/a StartupWMClass=dev.zed.Zed' \
+    "$pkg_root/usr/share/applications/dev.zed.Zed.desktop"
+chmod 644 "$pkg_root/usr/share/applications/dev.zed.Zed.desktop"
 
 if [[ -f "$app_dir/licenses.md" ]]; then
     cp "$app_dir/licenses.md" "$pkg_root/usr/share/doc/zed-flutter/licenses.md"
@@ -191,7 +193,7 @@ Description: Unofficial experimental Flutter fork of the Zed editor
  refactoring support.
  .
  This package installs a self-contained zed.app under
- /usr/lib/zed-flutter/zed.app and a /usr/bin/zed-flutter launcher.
+ /usr/lib/zed-flutter/zed.app and a /usr/bin/zed launcher.
  When installed with sudo by a user that already has a local Zed
  installation at ~/.local/zed.app, the package replaces that directory
  with a symlink to the packaged app so package updates are picked up
@@ -203,7 +205,7 @@ cat > "$pkg_root/DEBIAN/postinst" <<'EOF'
 set -eu
 
 APP_DIR=/usr/lib/zed-flutter/zed.app
-SYSTEM_DESKTOP=/usr/share/applications/dev.zed.Zed-flutter.desktop
+SYSTEM_DESKTOP=/usr/share/applications/dev.zed.Zed.desktop
 
 target_user="${ZED_FLUTTER_USER:-}"
 if [ -z "$target_user" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -273,7 +275,7 @@ if [ -n "${target_home:-}" ] && [ -d "$target_home" ]; then
             if [ ! -e "$desktop_file" ] && [ -f "$SYSTEM_DESKTOP" ]; then
                 sed \
                     -e "s|^TryExec=.*|TryExec=$local_app/bin/zed|" \
-                    -e "s|^Exec=/usr/bin/zed-flutter|Exec=$local_app/bin/zed|" \
+                    -e "s|^Exec=/usr/bin/zed|Exec=$local_app/bin/zed|" \
                     -e "s|^Icon=.*|Icon=$local_app/share/icons/hicolor/512x512/apps/zed.png|" \
                     "$SYSTEM_DESKTOP" > "$desktop_file"
                 printf '\n# Installed by zed-flutter package: remove on package uninstall.\n' >> "$desktop_file"
