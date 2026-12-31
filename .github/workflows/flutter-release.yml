@@ -115,9 +115,11 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
+      # -SkipRemoteServer: the setup .exe does not ship remote_server
+      # (not referenced by zed.iss); building it is ~20min of waste.
       - name: Build Windows installer (Inno Setup)
         shell: pwsh
-        run: script/bundle-windows.ps1 -Architecture x86_64
+        run: script/bundle-windows.ps1 -Architecture x86_64 -SkipRemoteServer
 
       - name: Show sccache stats
         if: always()
