@@ -110,17 +110,34 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
+      # Keep the sccache daemon alive across long single-crate compiles /
+      # linking phases: its default idle exit resets hit counters and may
+      # explain the 0% Rust hit rate measured in run 53002474925.
+      SCCACHE_IDLE_TIMEOUT: "3600"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache Rust dependencies/build artifacts
-        uses: Swatinem/rust-cache@v2
+      # Same recipe as the deb job (proven 98.98% Rust hit rate there):
+      # registry/git/bin only, no target dir. sccache carries artifacts.
+      - name: Cache cargo registry/git/bin (sources only, no target)
+        uses: actions/cache@v4
         with:
-          shared-key: flutter-release-windows-x86_64
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+          key: cargo-registry-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-windows-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Diagnose sccache environment
+        shell: pwsh
+        run: |
+          sccache --version
+          "RUSTC_WRAPPER=$env:RUSTC_WRAPPER SCCACHE_GHA_ENABLED=$env:SCCACHE_GHA_ENABLED SCCACHE_IDLE_TIMEOUT=$env:SCCACHE_IDLE_TIMEOUT"
 
       # -SkipRemoteServer: the setup .exe does not ship remote_server
       # (not referenced by zed.iss); building it is ~20min of waste.
